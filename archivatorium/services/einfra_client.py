@@ -20,7 +20,7 @@ from archivatorium.services.llm_client import (
     ProviderCapability,
 )
 
-EINFRA_STRUCTURED_OUTPUT_TOKENS = 8192
+EINFRA_STRUCTURED_OUTPUT_TOKENS = 32_768
 EINFRA_OCR_OUTPUT_TOKENS = 16384
 EINFRA_REQUEST_TIMEOUT = 300.0
 

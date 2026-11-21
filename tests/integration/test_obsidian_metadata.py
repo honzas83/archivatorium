@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from archivatorium.cli import cli
@@ -192,9 +193,10 @@ def test_substantive_output_includes_tags_section(
     assert body.count("#Tags/") >= 3
 
 
+@pytest.mark.parametrize("recover", [True, False])
 @patch("ollama.Client.chat")
-def test_tagging_quality_failure_does_not_write_incomplete_output(
-    mock_chat: Any, tmp_path: Path, hierarchy_file: Path, useful_tags_file: Path
+def test_metadata_retries_failed_documents_without_repeating_completed_stages(
+    mock_chat: Any, tmp_path: Path, hierarchy_file: Path, useful_tags_file: Path, recover: bool
 ) -> None:
     input_dir = tmp_path / "input"
     input_dir.mkdir()
@@ -207,9 +209,25 @@ def test_tagging_quality_failure_does_not_write_incomplete_output(
     )
 
     runner = CliRunner()
-    with patch(
-        "archivatorium.services.tagging_service.TaggingService.extract_tags",
-        side_effect=TaggingQualityError("quality failure"),
+    failure = TaggingQualityError("quality failure")
+    replace = Path.replace
+
+    def replace_output(source: Path, target: Path) -> Path:
+        if target == output_dir / "test.md" and write_output.call_count == 1:
+            raise OSError("temporary write failure")
+        return replace(source, target)
+
+    with (
+        patch(
+            "archivatorium.services.tagging_service.TaggingService.extract_tags",
+            side_effect=(
+                [failure, AggregatedTaggingResult(conceptual_tags=["Nuclear-Planning"])]
+                if recover
+                else failure
+            ),
+        ) as tagging,
+        patch("archivatorium.processor_metadata.time.sleep"),
+        patch.object(Path, "replace", autospec=True, side_effect=replace_output) as write_output,
     ):
         result = runner.invoke(
             cli,
@@ -225,4 +243,10 @@ def test_tagging_quality_failure_does_not_write_incomplete_output(
         )
 
     assert result.exit_code == 0
-    assert not (output_dir / "test.md").exists()
+    mock_chat.assert_called_once()
+    assert tagging.call_count == (2 if recover else 5)
+    assert write_output.call_count == (2 if recover else 0)
+    if recover:
+        assert "#Tags/Nuclear-Planning" in (output_dir / "test.md").read_text()
+    else:
+        assert not (output_dir / "test.md").exists()

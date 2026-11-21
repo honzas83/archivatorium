@@ -48,7 +48,7 @@ def test_structured_request_uses_json_schema_and_reasoning_mapping() -> None:
     kwargs = sdk.chat.completions.create.call_args.kwargs
     assert kwargs["model"] == "qwen3.8-27b"
     assert kwargs["reasoning_effort"] == "none"
-    assert kwargs["max_completion_tokens"] == 8192
+    assert kwargs["max_completion_tokens"] == 32_768
     assert kwargs["temperature"] == 0
     assert kwargs["response_format"] == {
         "type": "json_schema",

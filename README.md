@@ -129,10 +129,12 @@ The `glm` mode, explicit `--top-k`, repetition options, and `--num-predict=-1` a
 their Ollama-native semantics cannot be represented safely. Model availability can change; use
 `--model` to select another service model and expect a clear error rather than automatic substitution.
 
-OCR and metadata use up to five total attempts per model operation, including request errors
-(such as `invalid_request`) and metadata schema validation failures. These failures share one
-attempt budget; provider retries do not multiply it. If OCR processing still fails, completed
-pages are saved to the output Markdown before the command continues to the next PDF. Restarting the same command resumes from the missing page using those saved pages as context.
+e-INFRA metadata and tagging request up to 32,768 output tokens per call, including reasoning.
+OCR and metadata use up to five attempts per model operation, including request errors and
+metadata schema validation failures. If a metadata document still fails, the command makes up to
+five document attempts in the same run, reusing completed extraction stages. If OCR fails,
+the command saves completed pages to Markdown before moving on to the next PDF. Restarting
+the same command resumes from the missing page using saved pages as context.
 Keep page headers enabled (the default) for automatic resume; `--no-page-header` output cannot
 identify completed pages.
 
