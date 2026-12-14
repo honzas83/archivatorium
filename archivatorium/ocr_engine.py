@@ -21,6 +21,8 @@ from archivatorium.services.llm_client import (
     ReasoningDirective,
 )
 from archivatorium.services.ollama_client import OllamaTransport
+from archivatorium.services.provenance import Invocation, ProvenanceError, atomic_publish
+from archivatorium.utils.metadata import read_lineage, split_frontmatter, stringify_frontmatter
 from archivatorium.utils.model_think import MODEL_THINK_DEFAULT, ModelThink
 
 logger = logging.getLogger("archivatorium.ocr_engine")
@@ -117,6 +119,7 @@ FIRERED_USER_PROMPT = (
     "- Output only the converted Markdown."
 )
 
+OCR_CONTEXT_TOKENS = 8192 * 3
 OllamaOptionValue: TypeAlias = int | float
 
 
@@ -280,6 +283,7 @@ class OCREngine:
         num_predict: int | None = None,
         model_think: ModelThink = MODEL_THINK_DEFAULT,
         llm_client: LLMClient | None = None,
+        invocation: Invocation | None = None,
     ):
         self.host = host or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
         self.user = user or os.environ.get("OLLAMA_USER")
@@ -306,6 +310,7 @@ class OCREngine:
             self.client = None
             self.llm_client = llm_client
         self.provider = self.llm_client.provider
+        self.invocation = invocation
 
     def _build_client(self) -> Client:
         timeout = httpx.Timeout(240.0)
@@ -372,11 +377,15 @@ class OCREngine:
                         "Calling e-INFRA (attempt %d) for image %s", attempt, image_path.name
                     )
                 response = self.llm_client.generate_text(request)
+                if self.invocation is not None:
+                    self.invocation.observe_model(response.served_model_id)
                 normalized_content = normalize_ocr_response(response.visible_text)
                 logger.info(
                     "Received %d characters of OCR text from model", len(normalized_content)
                 )
                 return normalized_content
+            except ProvenanceError:
+                raise
             except Exception as e:
                 last_err = e
                 if self.provider == "ollama":
@@ -486,19 +495,25 @@ class OCREngine:
 
             # 1) Parse existing pages if output_md exists
             existing_pages = {}
+            previous_refs: list[str] = []
             if output_md and output_md.exists() and page_header:
                 try:
                     existing_content = output_md.read_text(encoding="utf-8")
-                    existing_pages = MarkdownPageParser.parse_pages(existing_content)
+                    _, _, body = split_frontmatter(existing_content)
+                    existing_pages = MarkdownPageParser.parse_pages(body)
+                    previous_refs = read_lineage(existing_content)
+                except OSError as ex:
+                    if self.invocation is not None:
+                        raise
+                    logger.warning("Failed to parse existing output %s: %s", output_md, ex)
+                else:
                     logger.info(
                         "Parsed %d existing pages from %s", len(existing_pages), output_md.name
                     )
-                except Exception as ex:
-                    logger.warning("Failed to parse existing output %s: %s", output_md, ex)
-
             # 2) Process pages in the range
             all_pages = dict(existing_pages)
             last_text = ""
+            recognized = False
 
             try:
                 for i in range(s, e + 1):
@@ -521,9 +536,10 @@ class OCREngine:
                         text = self.ocr_single_page(
                             image_path=png_path,
                             last_text=context_text,
-                            num_ctx=8192 * 3,
+                            num_ctx=OCR_CONTEXT_TOKENS,
                         )
                         all_pages[i] = text.strip()
+                        recognized |= bool(all_pages[i])
                         last_text = text
                     finally:
                         if png_path and png_path.exists():
@@ -543,7 +559,22 @@ class OCREngine:
                     chunks.append(header + all_pages[k])
 
                 merged = "".join(chunks).lstrip()
-                if output_md and (all_pages or not attempted_pages):
+                if output_md and self.invocation is not None and recognized:
+                    retained = (
+                        previous_refs
+                        if any(text.strip() for text in existing_pages.values())
+                        else []
+                    )
+                    merged = (
+                        stringify_frontmatter(
+                            {"manifest_ref": [*retained, self.invocation.persist()]}
+                        )
+                        + "\n"
+                        + merged.removeprefix("---\n\n")
+                    )
+                    atomic_publish(output_md, merged.encode("utf-8"))
+                    logger.info("Saved output to %s", output_md)
+                elif output_md and self.invocation is None and (all_pages or not attempted_pages):
                     output_md.parent.mkdir(parents=True, exist_ok=True)
                     output_md.write_text(merged, encoding="utf-8")
                     logger.info("Saved output to %s", output_md)

@@ -26,7 +26,9 @@ from archivatorium.services.llm_client import (
     StructuredLLMClient,
     structured_budget,
 )
+from archivatorium.services.provenance import Invocation, ProvenanceError, is_manifest_artifact
 from archivatorium.services.tagging_service import TaggingService
+from archivatorium.utils.files import copy_file, stage_pdf, staged_pdf_path
 from archivatorium.utils.metadata import (
     extract_last_page_header,
     flatten_metadata,
@@ -35,13 +37,14 @@ from archivatorium.utils.metadata import (
     generate_citation_callout,
     generate_citekey,
     is_generated_document_markdown,
-    mirror_file,
     parse_frontmatter,
     prefix_tag,
+    read_lineage,
     reconcile_metadata,
     safe_read_text,
     stringify_frontmatter,
     strip_generated_sections,
+    with_lineage,
 )
 from archivatorium.utils.model_think import MODEL_THINK_DEFAULT, ModelThink
 from archivatorium.utils.nlp import conceptual_tag_key
@@ -108,6 +111,7 @@ class MetadataProcessor:
         citekey_mode: str = "stem",
         model_think: ModelThink = MODEL_THINK_DEFAULT,
         budget_policy: BudgetPolicy | None = None,
+        invocation: Invocation | None = None,
     ):
         self.client = ollama_client
         self.output_dir = output_dir
@@ -119,6 +123,7 @@ class MetadataProcessor:
         self.citekey_mode = citekey_mode
         self.model_think = model_think
         self.budget_policy = budget_policy
+        self.invocation = invocation
         self.conceptual_tag_counts: Counter[str] = Counter()
         self.established_conceptual_tags: set[str] = set()
         self.topic_counts: Counter[str] = Counter()
@@ -145,6 +150,7 @@ class MetadataProcessor:
             citekey_mode=self.citekey_mode,
             model_think=self.model_think,
             budget_policy=self.budget_policy,
+            invocation=self.invocation,
         )
         worker.conceptual_tag_counts = self.conceptual_tag_counts.copy()
         worker.established_conceptual_tags = self.established_conceptual_tags.copy()
@@ -164,13 +170,10 @@ class MetadataProcessor:
 
     def get_mirrored_pdf_path(self, input_file: Path) -> Path:
         """Return the generated vault location for a source PDF beside its Markdown."""
-        relative_parent = Path()
-        if self.input_dir:
-            try:
-                relative_parent = input_file.relative_to(self.input_dir).parent
-            except ValueError:
-                relative_parent = Path()
-        return self.output_dir / relative_parent / "pdf" / f"{input_file.stem}.pdf"
+        relative_pdf = Path(input_file.name)
+        if self.input_dir and input_file.is_relative_to(self.input_dir):
+            relative_pdf = input_file.relative_to(self.input_dir)
+        return self.output_dir / staged_pdf_path(relative_pdf)
 
     def _get_pdf_link(self, input_file: Path) -> str:
         """Calculates the Obsidian-style link to the mirrored source PDF."""
@@ -279,6 +282,7 @@ class MetadataProcessor:
 
     def _parse_source_and_strip_generated_sections(self, raw_content: str) -> ParsedSource:
         existing_metadata, _ = parse_frontmatter(raw_content)
+        existing_metadata.pop("manifest_ref", None)
         return ParsedSource(
             raw_content=raw_content,
             cleaned_content=strip_generated_sections(raw_content),
@@ -532,6 +536,7 @@ class MetadataProcessor:
         output_file: Path,
     ) -> dict[str, Any]:
         raw_dict = dict(extracted_metadata.raw_dict)
+        raw_dict.pop("manifest_ref", None)
         raw_dict["source"] = self._get_pdf_link(input_file)
         raw_dict["citekey"] = generate_citekey(
             output_file=output_file,
@@ -544,6 +549,7 @@ class MetadataProcessor:
 
     def _render_frontmatter(self, metadata_dict: dict[str, Any]) -> FrontmatterStage:
         metadata = dict(metadata_dict)
+        metadata.pop("manifest_ref", None)
         title = metadata.get("title", "")
         abstract = metadata.pop("abstract", "")
         metadata.pop("tags", [])
@@ -673,9 +679,14 @@ class MetadataProcessor:
                 frontmatter = self._render_frontmatter(metadata)
                 callouts = self._render_callouts(frontmatter, tag_sections, parsed.cleaned_content)
                 new_content = self._assemble_output(frontmatter, callouts)
+                if self.invocation is not None:
+                    refs = read_lineage(parsed.raw_content)
+                    new_content = with_lineage(new_content, refs, self.invocation.persist())
                 written_file = self._write_output(output_file, new_content)
                 self._ingest_generated_output_tags(written_file, new_content)
                 return True
+            except ProvenanceError:
+                raise
             except SizingError as exc:
                 logger.error("Could not size model request for %s: %s", input_file, exc)
                 return False
@@ -701,7 +712,9 @@ class MetadataProcessor:
         """
         if all_files:
             pattern = "**/*" if recursive else "*"
-            return [f for f in input_dir.glob(pattern) if f.is_file()]
+            return [
+                f for f in input_dir.glob(pattern) if f.is_file() and not is_manifest_artifact(f)
+            ]
 
         pattern = f"**/{mask}" if recursive else mask
         all_files_list = input_dir.glob(pattern)
@@ -727,15 +740,9 @@ class MetadataProcessor:
                 frequent_tags = [tag for tag, _ in self.conceptual_tag_counts.most_common(50)]
                 self.process_file(input_file, output_file, frequent_tags)
             elif input_file.suffix.lower() == ".pdf":
-                pdf_output_file = self.get_mirrored_pdf_path(input_file)
-                if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
-                    raise ValueError(
-                        f"Ambiguous mirrored PDF target already exists: {pdf_output_file}"
-                    )
-                mirror_file(input_file, pdf_output_file)
+                stage_pdf(input_file, self.get_mirrored_pdf_path(input_file))
             else:
-                # Mirror other non-markdown files (or filtered md files)
-                mirror_file(input_file, output_file)
+                copy_file(input_file, output_file)
 
     def preflight_scan(self) -> None:
         """Scan output once and populate the registry and global counters with existing tags."""

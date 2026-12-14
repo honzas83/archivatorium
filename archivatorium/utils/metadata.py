@@ -9,8 +9,8 @@ from typing import Any
 import yaml
 
 from archivatorium.data_model import PageMetadata
+from archivatorium.services.provenance import ID_PATTERN
 from archivatorium.utils.nlp import normalize_tag_component
-
 
 GENERATED_SUPPORT_FILENAMES = {
     "metadata_index.xlsx",
@@ -22,37 +22,74 @@ GENERATED_SUPPORT_DIR_PARTS = {
 }
 
 
+_FRONTMATTER_START = re.compile(r"^---[ \t]*\r?\n")
+_LEGACY_OCR_START = re.compile(r"^---[ \t]*\r?\n\s*# Page [0-9]+(?:\s|$)")
+_FRONTMATTER = re.compile(r"^---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL)
+_PROVENANCE_KEY = re.compile(r"""(?:^|[\s{,])["']?manifest_ref["']?\s*:""")
+
+
+def split_frontmatter(content: str) -> tuple[dict[str, Any], str, str]:
+    """Return parsed YAML, its original prefix, and the untouched Markdown body."""
+    if not _FRONTMATTER_START.match(content) or _LEGACY_OCR_START.match(content):
+        return {}, "", content
+
+    match = _FRONTMATTER.match(content)
+    if match is not None:
+        try:
+            metadata = yaml.safe_load(match[1])
+            if isinstance(metadata, dict):
+                return metadata, match[0], content[match.end() :]
+        except yaml.YAMLError:
+            pass
+    return {}, "", content
+
+
 def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
-    """
-    Parses YAML frontmatter from a string.
-    Only consumes the frontmatter if it is a valid YAML dictionary.
+    metadata, prefix, body = split_frontmatter(content)
+    return metadata, body.lstrip() if prefix else body
 
-    Args:
-        content: The content of the file.
 
-    Returns:
-        A tuple containing (metadata_dict, body_content).
-    """
-    if not content.startswith("---"):
-        return {}, content
+def read_lineage(content: str) -> list[str]:
+    if not (start := _FRONTMATTER_START.match(content)) or _LEGACY_OCR_START.match(content):
+        return []
+    match = _FRONTMATTER.match(content)
+    if match is None:
+        if _PROVENANCE_KEY.search(content[start.end() :]):
+            raise ValueError("unclosed provenance frontmatter")
+        return []
 
-    # Split by lines that are exactly '---'
-    parts = re.split(r"^---\s*$", content, maxsplit=2, flags=re.MULTILINE)
-
-    expected_parts = 3
-    if len(parts) < expected_parts:
-        # Not a complete frontmatter block
-        return {}, content
-
+    block = match[1]
     try:
-        metadata = yaml.safe_load(parts[1])
-        if isinstance(metadata, dict):
-            return metadata, parts[2].lstrip()
-    except yaml.YAMLError:
-        pass
+        metadata = yaml.safe_load(block)
+        if not isinstance(metadata, dict) or "manifest_ref" not in metadata:
+            return []
+        mapping = yaml.compose(block, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        if _PROVENANCE_KEY.search(block):
+            raise ValueError("malformed provenance frontmatter") from exc
+        return []
+    if (
+        isinstance(mapping, yaml.MappingNode)
+        and sum(key.value == "manifest_ref" for key, _value in mapping.value) > 1
+    ):
+        raise ValueError("duplicate manifest_ref field")
 
-    # If not a dict or failed to parse, it's just content that happens to have ---
-    return {}, content
+    refs = metadata["manifest_ref"]
+    if (
+        not isinstance(refs, list)
+        or not all(isinstance(ref, str) and re.fullmatch(ID_PATTERN, ref) for ref in refs)
+        or len(refs) != len(set(refs))
+    ):
+        raise ValueError(
+            "manifest_ref must contain distinct 12-character lowercase hexadecimal IDs"
+        )
+    return list(refs)
+
+
+def with_lineage(content: str, refs: list[str], command_id: str) -> str:
+    metadata, _, body = split_frontmatter(content)
+    metadata["manifest_ref"] = [*refs, command_id]
+    return stringify_frontmatter(metadata) + body
 
 
 def stringify_frontmatter(metadata: dict[str, Any]) -> str:

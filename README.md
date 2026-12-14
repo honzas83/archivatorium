@@ -49,7 +49,7 @@ Never place a token directly in command arguments or commit credential files. Th
 
 ## Usage
 
-The toolkit provides several primary commands for processing documents: `ocr`, `clean`, `metadata`, and `interlink`.
+The four processing stages share the same syntax. Run `archivatorium COMMAND IN_DIR OUT_DIR` when installed, or `python archivatorium.py COMMAND IN_DIR OUT_DIR` from the checkout. Use separate input and output directories for each stage. Each stage leaves the source Markdown intact and carries PDFs into `pdf/` beside the corresponding output record. PDFs are hard-linked on compatible filesystems and copied across filesystems.
 
 ### 1. OCR Processing
 Converts multipage PDF files in `INPUT_DIR` recursively to Markdown files in `OUTPUT_DIR` using the
@@ -187,8 +187,8 @@ Use `archivatorium -v metadata ...` to see coverage and token diagnostics.
 - `--overwrite`: Overwrite existing files in output directory.
 - `--hierarchy-file`: Required path to a YAML topic hierarchy (e.g., `topics/NATO_themes.yaml`).
 - `--tags-file`: Required path to a YAML file containing useful tags (e.g., `topics/USEFUL_TAGS.yaml`).
-- `--vault-root PATH`: Optional Obsidian vault root; defaults to `OUTPUT_DIR`.
-- `--pdf-dir PATH`: Optional source PDF lookup directory; defaults to `OUTPUT_DIR`.
+- `--vault-root PATH` sets the Obsidian vault root. The default is `OUT_DIR`.
+- `--pdf-dir PATH` supplies additional source PDFs. The command always looks for PDFs in `IN_DIR`.
 - `--citekey-mode {stem,path}`: Deterministic citekey mode.
 - `--dry-run`: Scan inputs and report planned metadata actions.
 
@@ -276,10 +276,10 @@ archivatorium metadata INPUT_DIR OUTPUT_V2 \
 Generated PDFs are mirrored into a `pdf/` folder beside the generated Markdown file, and generated Markdown links to them as `[[pdf/<filename>.pdf]]`.
 
 ### 4. Interlinking Obsidian Vault
-Post-processes a generated Obsidian vault in-place to cross-link documents using archive codes, generate indices, and export metadata.
+Cross-links records from the input vault using archive codes, then writes the linked records, indexes, and metadata exports to `OUT_DIR`.
 
 ```bash
-archivatorium interlink [OPTIONS] VAULT_DIR
+archivatorium interlink [OPTIONS] IN_DIR OUT_DIR
 ```
 
 #### Options
@@ -287,6 +287,29 @@ archivatorium interlink [OPTIONS] VAULT_DIR
 - `--verbose`: Show detailed matching logs.
 - `--force`: Regenerate all links, even if they already exist.
 - `--unifications PATH`: Path to custom unification rules YAML.
+
+## Processing provenance
+
+For one manifest across stages and parallel jobs, set the shared directory to your release root before running the pipeline.
+
+```bash
+export ARCHIVATORIUM_MANIFEST_DIR="$PWD/release"
+```
+
+Run `ocr`, `clean`, `metadata`, and `interlink` as usual. Jobs can keep separate output directories and append to the same `release/manifest.jsonl` safely. Set the same absolute path in every job's environment, or pass `--manifest-dir DIRECTORY` to an individual command. All jobs need access to that directory on a filesystem that supports shared file locks and atomic rename.
+
+Use `archivatorium ocr INPUT_DIR OUTPUT_DIR --dry-run` to preview candidate PDFs. Dry runs skip manifest and frontmatter writes. If OCR resumes with earlier pages intact, the record keeps the earlier OCR IDs and adds the new ID when it saves more recognized content.
+
+Without a shared directory, each command carries the input's `manifest.jsonl` into its output root and adds its own entry. An existing output manifest keeps its entries, and any missing input entries are appended exactly once. The linked vault therefore includes the full history of the stages that fed it. The input manifest stays intact.
+
+A generated record's YAML `manifest_ref` lists its contributing command IDs in order. Look them up to inspect the revision, effective settings, provider and model, and configuration checksums.
+
+Ship the final `manifest.jsonl` with the release. Use `manifest merge` when assembling independent jobs that did not use a shared manifest. Run `manifest verify` to check a packaged release for missing references and ID conflicts.
+
+```bash
+archivatorium manifest merge FINAL_VAULT OCR_OUTPUT/manifest.jsonl CLEAN_OUTPUT/manifest.jsonl
+archivatorium manifest verify FINAL_VAULT
+```
 
 ## Development
 

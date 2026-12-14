@@ -14,6 +14,7 @@ from archivatorium.services.llm_client import (
     ModelRequest,
     ModelResponse,
 )
+from archivatorium.utils.metadata import parse_frontmatter
 
 
 def test_metadata_exposes_common_provider_options() -> None:
@@ -268,7 +269,7 @@ def test_einfra_multipage_ocr_preserves_layout_context_and_resume(tmp_path: Path
     assert all(request.delivery == "incremental" for request in fake.requests)
     assert "PAGE ONE" in fake.requests[1].messages[-1].text
     saved = (tmp_path / "ocr-output" / "document.md").read_text(encoding="utf-8")
-    assert saved == "---\n\n# Page 1\n\nPAGE ONE\n\n---\n\n# Page 2\n\nPAGE TWO"
+    assert parse_frontmatter(saved)[1] == "# Page 1\n\nPAGE ONE\n\n---\n\n# Page 2\n\nPAGE TWO"
 
 
 @pytest.mark.parametrize("total", [5_000, 16_000, 65_536, None])
@@ -366,9 +367,11 @@ def test_metadata_tokenizer_option_help_and_configuration_errors(
     assert "--llm-tokenizer-file" in CliRunner().invoke(cli, ["metadata", "--help"]).output
     tokenizer_file = tmp_path / "tokenizer.json"
     tokenizer_file.write_text("invalid tokenizer")
+    source_dir = tmp_path / "input"
+    source_dir.mkdir()
     args = [
         "metadata",
-        str(tmp_path),
+        str(source_dir),
         str(tmp_path / "output"),
         "--hierarchy-file",
         str(hierarchy_file),

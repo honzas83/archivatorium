@@ -13,6 +13,8 @@ from threading import Lock
 from typing import Any
 from unicodedata import normalize
 
+from archivatorium.services.provenance import digest
+
 logger = logging.getLogger(__name__)
 DOCUMENT_TOKEN_LIMIT = 32_000
 TokenCounter = Callable[[str], int]
@@ -54,8 +56,9 @@ def context_rejected(exc: Exception) -> bool:
 
 
 class _LocalTokenizer:
-    def __init__(self, tokenizer: Any) -> None:
+    def __init__(self, tokenizer: Any, source_digest: str) -> None:
         self._tokenizer = tokenizer
+        self.source_digest = source_digest
 
     def __call__(self, text: str) -> int:
         return len(self._tokenizer.encode(text, add_special_tokens=False).ids)
@@ -71,19 +74,20 @@ class _LocalTokenizer:
         return offsets[tokens][0]
 
 
-def load_tokenizer(path: Path) -> TokenCounter:
+def load_tokenizer(path: Path) -> _LocalTokenizer:
     try:
         module = importlib.import_module("tokenizers")
     except ImportError:
         raise SizingError("--llm-tokenizer-file requires the model-tokenizer extra") from None
     try:
-        tokenizer = module.Tokenizer.from_file(str(path))
+        raw = path.read_bytes()
+        tokenizer = module.Tokenizer.from_str(raw.decode("utf-8"))
         tokenizer.no_truncation()
         tokenizer.no_padding()
     except Exception:  # noqa: BLE001 - malformed tokenizer errors can include the file contents
         raise SizingError("Could not load a valid tokenizer from --llm-tokenizer-file") from None
 
-    return _LocalTokenizer(tokenizer)
+    return _LocalTokenizer(tokenizer, digest(raw))
 
 
 def _gemma_bytes(text: str) -> int:

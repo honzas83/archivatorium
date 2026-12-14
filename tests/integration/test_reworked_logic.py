@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from archivatorium.cli import main
+from archivatorium.utils.metadata import parse_frontmatter
 
 
 def test_reworked_logic_integration(tmp_path: Path) -> None:
@@ -210,7 +211,7 @@ def test_wrapping_with_blank_lines(tmp_path: Path) -> None:
             pass
 
     out_content = (output_dir / "table.md").read_text()
-    lines = out_content.splitlines()
+    lines = parse_frontmatter(out_content)[1].splitlines()
 
     # Check alignment
     assert "|" in lines[0]

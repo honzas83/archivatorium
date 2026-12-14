@@ -29,6 +29,7 @@ from archivatorium.services.llm_budget import (
     SizingError,
 )
 from archivatorium.services.llm_client import StructuredLLMClient, structured_budget
+from archivatorium.services.provenance import Invocation
 from archivatorium.services.windowing_service import SlidingWindowService
 from archivatorium.utils.model_think import MODEL_THINK_DEFAULT, ModelThink
 from archivatorium.utils.nlp import (
@@ -86,6 +87,7 @@ class TaggingService:
         model_name: str = "gemma4:31b",
         model_think: ModelThink = MODEL_THINK_DEFAULT,
         budget_policy: BudgetPolicy | None = None,
+        invocation: Invocation | None = None,
     ):
         self.client = ollama_client
         self.windowing_service = windowing_service
@@ -95,6 +97,7 @@ class TaggingService:
         self.model_name = model_name
         self.model_think = model_think
         self.budget_policy = budget_policy
+        self.invocation = invocation
         self.flattening_service = FlatteningService()
 
         # Load and Normalize Themes
@@ -147,8 +150,10 @@ class TaggingService:
 
     def _load_yaml(self, path: Path, *, label: str) -> dict[str, Any]:
         try:
-            with open(path, encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+            raw = path.read_bytes()
+            data = yaml.safe_load(raw.decode("utf-8"))
+            if self.invocation is not None:
+                self.invocation.configuration(label.replace(" ", "_"), path, raw)
         except (OSError, yaml.YAMLError) as exc:
             raise TaxonomyValidationError(
                 f"Failed to load {label} YAML from {path}: {exc}"

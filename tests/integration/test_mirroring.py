@@ -38,3 +38,29 @@ def test_mirror_file_fallback_on_exists(tmp_path):
     mirror_file(source_file, target_file)
 
     assert target_file.read_text() == "New Content"
+
+
+def test_stage_pdf_copies_on_exdev_without_overwriting_other_content(tmp_path, monkeypatch):
+    import errno
+
+    import pytest
+
+    from archivatorium.utils.files import stage_pdf
+
+    original = tmp_path / "source.pdf"
+    original.write_bytes(b"original")
+    target = tmp_path / "staged" / "pdf" / original.name
+
+    def cross_device(*args):
+        raise OSError(errno.EXDEV, "simulated different devices")
+
+    monkeypatch.setattr(os, "link", cross_device)
+    stage_pdf(original, target)
+    stage_pdf(original, target)
+    assert target.read_bytes() == original.read_bytes()
+    assert not target.samefile(original)
+    target.write_bytes(b"another document")
+    with pytest.raises(ValueError, match="Ambiguous mirrored PDF"):
+        stage_pdf(original, target)
+    assert original.read_bytes() == b"original"
+    assert target.read_bytes() == b"another document"

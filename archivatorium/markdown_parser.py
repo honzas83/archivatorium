@@ -5,8 +5,8 @@ from typing import Dict
 class MarkdownPageParser:
     """Parses page contents from generated markdown files using page headers."""
 
-    # Matches: --- \n\n # Page X \n\n or similar variants, capturing page number.
-    PAGE_HEADER_PATTERN = re.compile(r"(?:^|\n)---\s*\n+# Page (\d+)\s*\n+", re.MULTILINE)
+    # The first heading can follow frontmatter directly; subsequent pages need a separator.
+    PAGE_HEADER_PATTERN = re.compile(r"(?:\A[ \t\r\n]*|(?:\A|\n)---\s*\n+)# Page (\d+)\s*\n+")
 
     @classmethod
     def parse_pages(cls, content: str) -> Dict[int, str]:
