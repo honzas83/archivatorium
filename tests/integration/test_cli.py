@@ -44,8 +44,8 @@ def test_directory_mirroring(tmp_path: Path) -> None:
 def test_cli_help() -> None:
     from click.testing import CliRunner
     from archivatorium.cli import cli
+
     runner = CliRunner()
     result = runner.invoke(cli, ["--help"])
     assert result.exit_code == 0
     assert "A toolkit for cleaning, formatting, and validating OCR outputs" in result.output
-

@@ -151,8 +151,7 @@ def test_metadata_prompt_routes_generic_sources_to_primary_function(processor: A
     assert "filename, title, headings, opening formula, structure, stated purpose" in prompt
     assert "Choose by the primary document form, not attachments" in prompt
     assert (
-        "report = explanatory, advisory, analytical, status, findings, activity, outcome"
-        in prompt
+        "report = explanatory, advisory, analytical, status, findings, activity, outcome" in prompt
     )
     assert "note = brief notes, annotations, informal records" in prompt
     assert "working_paper = draft, discussion" in prompt
