@@ -94,12 +94,14 @@ def test_budgeted_ollama_capacity_uses_configured_and_running_limits():
         "model_info": {"general.architecture": "gemma4", "gemma4.context_length": 131072},
         "parameters": "temperature 0.1\nnum_ctx 45056",
         "template": "model template",
+        "modelfile": 'LICENSE """' + "license" * 1000 + '"""\nSYSTEM """System configuration"""',
     }
     native.ps.return_value = {"models": [{"model": "gemma4:31b", "context_length": 49152}]}
     limits = OllamaTransport(native).metadata_context("gemma4:31b")
     assert limits.total == 45056
     assert limits.completion == 2048
     assert limits.tokenizer_family == "gemma4"
+    assert limits.framing == 128 + len("model template") + len("System configuration") + 2
     native.generate.assert_not_called()
     native.show.return_value["parameters"] = ""
     native.ps.side_effect = [{"models": []}, native.ps.return_value]
@@ -122,3 +124,29 @@ def test_ollama_architecture_ceiling_alone_is_not_runtime_evidence():
     native.ps.return_value = {"models": []}
     with pytest.raises(SizingError, match="Ollama.*context"):
         OllamaTransport(native).metadata_context("gemma4:31b")
+
+
+def test_budgeted_native_context_rejection_is_terminal_and_sanitized():
+    from unittest.mock import MagicMock
+
+    import pytest
+    from ollama import ResponseError
+
+    from archivatorium.models.metadata import MetadataSchema
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits, SizingError
+    from archivatorium.services.llm_client import LLMClient, structured_budget
+    from archivatorium.services.ollama_client import OllamaTransport
+
+    native = MagicMock()
+    native.chat.side_effect = ResponseError(
+        "input exceeds context length: sample-private-body", 400
+    )
+    client = LLMClient(OllamaTransport(native), "gemma4:31b")
+    policy = BudgetPolicy(lambda: ContextLimits(65_536, 2048), counter=len)
+    budget = structured_budget(policy, "metadata", "", MetadataSchema)
+
+    with pytest.raises(SizingError, match="Ollama rejected") as error:
+        client.extract_structured("request", MetadataSchema, budget=budget)
+
+    assert "sample-private-body" not in str(error.value)
+    native.chat.assert_called_once()

@@ -408,3 +408,26 @@ def test_metadata_capacity_scopes_catalog_fallback_to_official_endpoint():
     limits = custom.metadata_context("qwen3.8-27b")
     assert (limits.total, limits.completion, limits.tokenizer_family) == (32000, 4096, None)
     assert official.metadata_context("qwen3.8-27b").total == 32000
+
+
+def test_budgeted_remote_context_rejection_does_not_repeat_payload():
+    from unittest.mock import MagicMock
+
+    from archivatorium.models.metadata import MetadataSchema
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits, SizingError
+    from archivatorium.services.llm_client import LLMClient, structured_budget
+
+    exc = RuntimeError("response body")
+    exc.status_code = 400  # type: ignore[attr-defined]
+    exc.code = "context_length_exceeded"  # type: ignore[attr-defined]
+    sdk = MagicMock()
+    sdk.chat.completions.create.side_effect = exc
+    client = LLMClient(EinfraTransport("secret", client=sdk), "model")
+    policy = BudgetPolicy(lambda: ContextLimits(65_536, 2048), counter=len)
+    budget = structured_budget(policy, "metadata", "", MetadataSchema)
+
+    with pytest.raises(SizingError, match="e-INFRA rejected") as error:
+        client.extract_structured("request", MetadataSchema, budget=budget)
+
+    assert "response body" not in str(error.value)
+    sdk.chat.completions.create.assert_called_once()

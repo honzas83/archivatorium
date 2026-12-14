@@ -1,6 +1,10 @@
+from bisect import bisect_left
+from collections.abc import Iterator
 from typing import Any
 
 import tiktoken
+
+from archivatorium.services.llm_budget import PassBudget
 
 
 class SlidingWindowService:
@@ -10,16 +14,37 @@ class SlidingWindowService:
     """
 
     def __init__(
-        self, window_size: int = 28000, overlap: int = 2000, encoding_name: str = "cl100k_base"
+        self,
+        window_size: int = 28000,
+        overlap: int = 2000,
+        encoding_name: str = "cl100k_base",
+        *,
+        load_encoding: bool = True,
     ):
         self.window_size = window_size
         self.overlap = overlap
         self.encoding: Any = None
+        if not load_encoding:
+            return
         try:
             self.encoding = tiktoken.get_encoding(encoding_name)
         except Exception:
             # Fallback if tiktoken encoding is not available
             self.encoding = None
+
+    def get_budgeted_windows(self, text: str, budget: PassBudget) -> Iterator[str]:
+        start = 0
+        while start < len(text):
+            end = start + budget.extent(text, start)
+            window = text[start:end]
+            yield window
+            if end == len(text):
+                return
+            overlap = min(self.overlap, budget.count(window) // 2)
+            candidates = range(start + 1, end)
+            start += 1 + bisect_left(
+                candidates, True, key=lambda offset: budget.count(text[offset:end]) <= overlap
+            )
 
     def get_windows(self, text: str) -> list[str]:
         """

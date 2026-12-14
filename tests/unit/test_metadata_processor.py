@@ -368,3 +368,43 @@ def test_process_file_callout_presence_and_normalization(processor: Any, tmp_pat
     # Check for Citing callout
     assert "> [!citing this document]" in content
     assert "date = {2026-05-07}" in content
+
+
+@pytest.mark.parametrize("size", [31_999, 32_000, 32_001])
+def test_primary_metadata_source_boundaries(tmp_path, size):
+    from unittest.mock import MagicMock
+
+    from archivatorium.models.metadata import MetadataSchema
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits
+
+    client = MagicMock()
+    client.extract_structured.return_value = MetadataSchema(date="2026-01-02")
+    policy = BudgetPolicy(lambda: ContextLimits(52_000, 2048), counter=len)
+    processor = MetadataProcessor(client, tmp_path, budget_policy=policy)
+    source = ("α" * 10_001 + "AFTER OLD LIMIT").ljust(size, "界")
+
+    processor._extract_document_metadata(Path("record.md"), source)
+
+    prompt = client.extract_structured.call_args.args[0]
+    assert source[:32_000] in prompt
+    assert (source in prompt) == (size <= 32_000)
+    assert "AFTER OLD LIMIT" in prompt
+    assert client.extract_structured.call_count == 1
+
+
+def test_date_sizing_failure_keeps_successful_primary(tmp_path):
+    from unittest.mock import MagicMock
+
+    from archivatorium.models.metadata import MetadataSchema
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits, SizingError
+
+    client = MagicMock()
+    client.extract_structured.side_effect = [
+        MetadataSchema(title="Primary"),
+        SizingError("Date request rejected"),
+    ]
+    policy = BudgetPolicy(lambda: ContextLimits(50_000, 2048), counter=len)
+    processor = MetadataProcessor(client, tmp_path, budget_policy=policy)
+    result = processor._extract_document_metadata(Path("record.md"), "X" * 32_001)
+    assert result.raw_dict["title"] == "Primary"
+    assert not result.raw_dict["date"]

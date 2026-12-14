@@ -43,6 +43,17 @@ def _model_name(name: str) -> str:
     return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
 
 
+def _model_system(details: Any) -> str:
+    if system := _field(details, "system"):
+        return str(system)
+    # The SDK's ShowResponse does not expose the API's system field in every release.
+    modelfile = _field(details, "modelfile") or ""
+    match = re.search(r'^SYSTEM[ \t]+(?:"""([\s\S]*?)"""|([^\r\n]*))', modelfile, re.MULTILINE)
+    if match is None:
+        return ""
+    return str(match[1] or match[2] or "")
+
+
 class OllamaTransport:
     """Translate shared requests to the established native Ollama chat API."""
 
@@ -82,7 +93,7 @@ class OllamaTransport:
             if value is not None
         )
         template_bytes = len((_field(details, "template") or "").encode("utf-8"))
-        system = _field(details, "system") or _field(details, "modelfile") or ""
+        system = _model_system(details)
         framing = 128 + template_bytes + len(system.encode("utf-8")) + 2 * system.count(" ")
         return ContextLimits(
             total,
@@ -147,9 +158,11 @@ class OllamaTransport:
             content = getattr(response, "message", {}).get("content", "")
             if not content and isinstance(response, dict):
                 content = response.get("message", {}).get("content", "")
+        prompt_tokens = positive_int(_field(response, "prompt_eval_count")) if budgeted else None
         return ModelResponse(
             visible_text=content or "",
             finish_state=CompletionState.COMPLETE,
+            usage={"prompt_tokens": prompt_tokens} if prompt_tokens is not None else None,
         )
 
 

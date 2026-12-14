@@ -11,12 +11,14 @@ from archivatorium.data_model import ProcessingConfig
 from archivatorium.processor_metadata import MetadataProcessor
 from archivatorium.services.indexing_service import IndexEntry, IndexingService
 from archivatorium.services.interlinking_service import InterlinkingService
+from archivatorium.services.llm_budget import SizingError
 from archivatorium.services.llm_client import LLMClient, LLMError
 from archivatorium.services.llm_factory import (
     LLMCommand,
     ProviderName,
     ProviderSelection,
     build_llm_client,
+    build_metadata_budget,
     resolve_connection,
     validate_ocr_configuration,
 )
@@ -172,6 +174,11 @@ def clean(  # noqa: PLR0913
     help="Protected file containing the e-INFRA API token.",
 )
 @click.option(
+    "--llm-tokenizer-file",
+    type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
+    help="Local tokenizer.json matching the selected model (model-tokenizer extra).",
+)
+@click.option(
     "--model", default=None, help="Model to use (provider-specific default when omitted)."
 )
 @click.option(
@@ -222,6 +229,7 @@ def metadata(  # noqa: PLR0913
     llm_provider: ProviderName,
     llm_base_url: str | None,
     llm_api_key_file: Path | None,
+    llm_tokenizer_file: Path | None,
     model: str | None,
     model_think: ModelThink,
     pdf_dir: Path | None,
@@ -247,7 +255,8 @@ def metadata(  # noqa: PLR0913
             )
         )
         llm_client = build_llm_client(connection, ollama_client_factory=OllamaClient)
-    except LLMError as exc:
+        budget_policy = build_metadata_budget(llm_client, connection.model, llm_tokenizer_file)
+    except (LLMError, SizingError) as exc:
         raise click.UsageError(str(exc)) from exc
 
     resolved_model = connection.model
@@ -258,7 +267,7 @@ def metadata(  # noqa: PLR0913
     if template_dir.exists() and not dry_run:
         initialize_vault_from_template(template_dir, output_dir)
 
-    windowing_service = SlidingWindowService()
+    windowing_service = SlidingWindowService(load_encoding=budget_policy is None)
     tagging_service = TaggingService(
         ollama_client=llm_client,
         windowing_service=windowing_service,
@@ -266,6 +275,7 @@ def metadata(  # noqa: PLR0913
         useful_tags_path=tags_file,
         model_name=resolved_model,
         model_think=model_think,
+        budget_policy=budget_policy,
     )
 
     processor = MetadataProcessor(
@@ -278,6 +288,7 @@ def metadata(  # noqa: PLR0913
         input_dir=input_dir,
         citekey_mode=citekey_mode,
         model_think=model_think,
+        budget_policy=budget_policy,
     )
     processor.preflight_scan()
 

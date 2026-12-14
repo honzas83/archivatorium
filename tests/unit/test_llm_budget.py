@@ -77,3 +77,7 @@ def test_local_tokenizer_ignores_saved_padding_and_truncation(tmp_path):
     assert counter("甲 𐍈 c") == 3
     assert budget.excerpt("甲 𐍈 c") == "甲 𐍈 "
     assert budget.excerpt("甲 𐍈 c", tail=True) == " 𐍈 c"
+    path.write_text("private invalid tokenizer data")
+    with pytest.raises(SizingError, match="Could not load a valid tokenizer") as error:
+        load_tokenizer(path)
+    assert "private invalid tokenizer data" not in str(error.value)

@@ -316,6 +316,15 @@ class LLMClient:
                 delay = exc.retry_after if isinstance(exc, LLMError) else None
                 time.sleep(delay if delay is not None else float(attempt))
                 continue
+            if budget is not None and response.usage is not None:
+                prompt_tokens = response.usage.get("prompt_tokens")
+                if prompt_tokens is not None:
+                    logger.debug(
+                        "%s provider counted %d prompt tokens for a %d-token context",
+                        budget.kind,
+                        prompt_tokens,
+                        budget.limits.total,
+                    )
             content = response.visible_text.strip()
             if content.startswith("```"):
                 content = re.sub(r"^```(?:json)?\s*", "", content)

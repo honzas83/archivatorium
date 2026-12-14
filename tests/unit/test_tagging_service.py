@@ -655,3 +655,28 @@ def test_reuse_hints_are_category_specific_in_prompt(
     assert "RESUMED #Entities PREFERRED VOCABULARY" in prompt
     assert "- Org: nato" in prompt
     assert "RESUMED #Topics HINTS (subordinate to taxonomy)" in prompt
+
+
+def test_budgeted_boilerplate_tagging_does_not_swallow_sizing_failure(
+    hierarchy_file, useful_tags_file
+):
+    from unittest.mock import MagicMock
+
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits, SizingError
+    from archivatorium.services.windowing_service import SlidingWindowService
+
+    client = MagicMock()
+    client.extract_structured.side_effect = SizingError("document context rejected")
+    policy = BudgetPolicy(lambda: ContextLimits(50_000, 2048), counter=len)
+    tagging = TaggingService(
+        client,
+        SlidingWindowService(load_encoding=False),
+        hierarchy_file,
+        useful_tags_file,
+        budget_policy=policy,
+    )
+    with pytest.raises(SizingError, match="context rejected"):
+        tagging.extract_tags(
+            "This document is incorporated into the initial document and cancelled."
+        )
+    assert client.extract_structured.call_count == 1

@@ -8,8 +8,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, cast
 
+from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits, load_tokenizer
 from archivatorium.services.llm_client import (
     LLMClient,
     LLMError,
@@ -170,6 +171,20 @@ def build_llm_client(
         EinfraTransport(connection.secret, base_url=connection.endpoint),
         default_model=connection.model,
     )
+
+
+class _MetadataContextClient(Protocol):
+    def metadata_context(self, model: str) -> ContextLimits: ...
+
+
+def build_metadata_budget(
+    client: StructuredLLMClient, model: str, tokenizer_file: Path | None
+) -> BudgetPolicy | None:
+    counter = load_tokenizer(tokenizer_file) if tokenizer_file is not None else None
+    if not callable(getattr(type(client), "metadata_context", None)):
+        return None  # Legacy structured client owns its transport and sizing.
+    discover = cast(_MetadataContextClient, client).metadata_context
+    return BudgetPolicy(lambda: discover(model), counter=counter)
 
 
 def validate_ocr_configuration(
