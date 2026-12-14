@@ -46,14 +46,14 @@ Prepare a fresh directory as below. Put a synthetic same-code English/French PDF
 ```bash
 work=data/044-add-processing-provenance
 mkdir -p "$work/pdf"
+export ARCHIVATORIUM_MANIFEST_DIR="$PWD/$work/vault"
 uv run archivatorium ocr "$work/pdf" "$work/ocr"
 uv run archivatorium metadata "$work/ocr" "$work/vault" \
   --hierarchy-file topics/NATO_themes.yaml --tags-file topics/USEFUL_TAGS.yaml
 uv run archivatorium interlink "$work/vault"
-uv run archivatorium manifest merge "$work/vault" "$work/ocr/manifest.jsonl"
 uv run archivatorium manifest verify "$work/vault"
 ```
 
-The merge includes the vault's existing metadata and interlink entries automatically. Inspect a linked document's `manifest_ref` against the root manifest and confirm that the three entries describe OCR, metadata, and interlink in that order. For repeated-link validation, compare that document before and after a second interlink run without `--force`. For regeneration validation, target a separate vault copy and run metadata against the original `"$work/ocr"` input with `--overwrite`, then compare the references before interlinking again.
+All three stages append directly to the vault manifest. Inspect a linked document's `manifest_ref` against that manifest and confirm that the three entries describe OCR, metadata, and interlink in that order. For repeated-link validation, compare that document before and after a second interlink run without `--force`. For regeneration validation, target a separate vault copy and run metadata against the original `"$work/ocr"` input with `--overwrite`, then compare the references before interlinking again.
 
 See the [processing contract](contracts/pipeline-provenance.md) for command behavior and the [release contract](contracts/release-manifest-cli.md) for parallel-job collection and diagnostics.

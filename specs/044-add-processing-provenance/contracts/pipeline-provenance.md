@@ -11,6 +11,8 @@
 
 A non-dry processing invocation appends one entry, including when there are no eligible files or every eligible file is skipped. Help and usage errors before processing begins produce zero entries. A successful entry is available before its ID can appear in Markdown, and a publication failure stops attributed writes and causes a CLI error. Independent invocations with identical arguments get different IDs. One invocation with many workers shares one ID.
 
+All four commands accept `--manifest-dir DIRECTORY` or the `ARCHIVATORIUM_MANIFEST_DIR` environment variable to append directly to `DIRECTORY/manifest.jsonl`. An explicit option takes precedence. Document output locations follow the normal stage arguments. Parallel jobs that use the same release directory coordinate through its manifest lock and can ship that manifest directly.
+
 `--dry-run` writes neither manifest entries nor frontmatter. The new OCR preview discovers candidate PDFs without contacting a model or writing OCR output. Existing clean dry-run reporting can still write its existing frequency report and filtered-line sidecar under its current options.
 
 The metadata mirroring pass reserves `manifest.jsonl` and the manifest writer's lock and temporary names so provenance files from another stage cannot become output file copies or hard links. Markdown copied unchanged carries its existing frontmatter verbatim. Clean's diagnostics and document indexes are ancillary outputs. The contribution contract covers the generated records.

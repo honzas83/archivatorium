@@ -62,10 +62,13 @@ def metadata_args(source: Path, vault: Path, hierarchy: Path, tags: Path) -> lis
     return ["metadata", source, vault, "--hierarchy-file", hierarchy, "--tags-file", tags]
 
 
+@pytest.mark.parametrize("shared", [False, True])
 def test_fresh_processing_and_clean_lineage(
-    tmp_path, monkeypatch, hierarchy_file, useful_tags_file
+    tmp_path, monkeypatch, hierarchy_file, useful_tags_file, shared
 ):
     pdf, ocr, cleaned, vault = [tmp_path / name for name in ("pdf", "ocr", "clean", "vault")]
+    if shared:
+        monkeypatch.setenv("ARCHIVATORIUM_MANIFEST_DIR", str(vault))
     pdf.mkdir()
     for name in (ENGLISH, FRENCH):
         (pdf / f"{name}.pdf").touch()
@@ -79,13 +82,19 @@ def test_fresh_processing_and_clean_lineage(
         run("interlink", vault)
         run("clean", ocr, cleaned, "--width", "12")
 
-    ocr_entry, clean = entries(ocr)[0], entries(cleaned)[0]
-    metadata, interlink = entries(vault)
+    if shared:
+        ocr_entry, metadata, interlink, clean = entries(vault)
+        assert not (ocr / "manifest.jsonl").exists()
+        assert not (cleaned / "manifest.jsonl").exists()
+        run("manifest", "verify", vault)
+    else:
+        ocr_entry, clean = entries(ocr)[0], entries(cleaned)[0]
+        metadata, interlink = entries(vault)
     target = (vault / f"{ENGLISH}.md").read_text()
     assert f"[French]({FRENCH}.md)" in target
     assert read_lineage(target) == [row["command_id"] for row in (ocr_entry, metadata, interlink)]
     assert ocr_entry["model"]["served_model_id"] == "actual-ocr"
-    assert "example-credential" not in (ocr / "manifest.jsonl").read_text()
+    assert "example-credential" not in ((vault if shared else ocr) / "manifest.jsonl").read_text()
     assert read_lineage((cleaned / f"{ENGLISH}.md").read_text()) == [
         ocr_entry["command_id"],
         clean["command_id"],
@@ -198,13 +207,16 @@ def test_legacy_and_dry_runs(tmp_path, monkeypatch, hierarchy_file, useful_tags_
     assert (record.read_bytes(), (vault / "manifest.jsonl").read_bytes()) == before
 
 
-def test_release_from_parallel_processing_jobs(tmp_path):
+@pytest.mark.parametrize("shared", [False, True])
+def test_release_from_parallel_processing_jobs(tmp_path, monkeypatch, shared):
     import shutil
     import subprocess
     import sys
 
     release = tmp_path / "release"
     release.mkdir()
+    if shared:
+        monkeypatch.setenv("ARCHIVATORIUM_MANIFEST_DIR", str(release))
     processes = []
     jobs = []
     for job in ("a", "b"):
@@ -235,12 +247,18 @@ def test_release_from_parallel_processing_jobs(tmp_path):
     for job_path in jobs:
         sources.append(job_path / "manifest.jsonl")
         shutil.copy(next(job_path.glob("*.md")), release)
-    duplicate = tmp_path / "copy.jsonl"
-    shutil.copy(sources[0], duplicate)
-    run("manifest", "merge", release, *sources, duplicate)
+    if shared:
+        assert not any(path.exists() for path in sources)
+        assert {entry["outputs"]["root"] for entry in entries(release)} == {
+            str(path) for path in jobs
+        }
+    else:
+        duplicate = tmp_path / "copy.jsonl"
+        shutil.copy(sources[0], duplicate)
+        run("manifest", "merge", release, *sources, duplicate)
+        duplicate.unlink()
     for directory in jobs:
         shutil.rmtree(directory)
-    duplicate.unlink()
     run("manifest", "verify", release)
     assert {row["command_id"] for row in entries(release)} == {
         read_lineage(path.read_text())[0] for path in release.glob("*.md")

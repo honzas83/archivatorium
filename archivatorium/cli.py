@@ -53,6 +53,7 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
     def decorate(callback: Callable[..., None]) -> Callable[..., None]:
         @wraps(callback)
         def run(**parameters: Any) -> None:
+            manifest_dir = parameters.pop("manifest_dir", None)
             if parameters.get("dry_run"):
                 callback(**parameters, invocation=None)
                 return
@@ -62,8 +63,13 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
                 for name, value in parameters.items()
                 if context.get_parameter_source(name) == click.core.ParameterSource.COMMANDLINE
             }
+            if (
+                context.get_parameter_source("manifest_dir")
+                == click.core.ParameterSource.COMMANDLINE
+            ):
+                supplied["manifest_dir"] = manifest_dir
             root = parameters["vault_dir" if stage == "interlink" else "output_dir"]
-            invocation = Invocation(stage, root, supplied)
+            invocation = Invocation(stage, root, supplied, manifest_dir=manifest_dir)
             invocation.inputs["root"] = parameters.get("input_dir", root)
             invocation.settings.update(
                 {
@@ -83,6 +89,8 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
                     }
                 }
             )
+            if manifest_dir is not None:
+                invocation.settings["manifest_dir"] = manifest_dir.absolute()
             try:
                 try:
                     callback(**parameters, invocation=invocation)
@@ -92,7 +100,13 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
             except ProvenanceError as exc:
                 raise click.ClickException(str(exc)) from None
 
-        return run
+        return click.option(
+            "--manifest-dir",
+            type=click.Path(file_okay=False, path_type=Path),
+            envvar="ARCHIVATORIUM_MANIFEST_DIR",
+            help="Append to manifest.jsonl in this shared directory.",
+            show_envvar=True,
+        )(run)
 
     return decorate
 

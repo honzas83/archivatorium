@@ -290,18 +290,24 @@ archivatorium interlink [OPTIONS] VAULT_DIR
 
 ## Processing provenance
 
-Each real `ocr`, `clean`, and `metadata` run adds an invocation to `OUTPUT_DIR/manifest.jsonl`. Interlinking records its run in `VAULT_DIR/manifest.jsonl`. A generated record's YAML `manifest_ref` lists the contributing command IDs in order. Look up those IDs to inspect the revision, effective settings, provider and model, and configuration checksums.
+For one manifest across stages and parallel jobs, set the shared directory to your release root before running the pipeline.
+
+```bash
+export ARCHIVATORIUM_MANIFEST_DIR="$PWD/release"
+```
+
+Run `ocr`, `clean`, `metadata`, and `interlink` as usual. Jobs can keep separate output directories and append to the same `release/manifest.jsonl` safely. Set the same absolute path in every job's environment, or pass `--manifest-dir DIRECTORY` to an individual command. All jobs need access to that directory on a filesystem that supports shared file locks and atomic rename.
 
 Use `archivatorium ocr INPUT_DIR OUTPUT_DIR --dry-run` to preview candidate PDFs. Dry runs skip manifest and frontmatter writes. If OCR resumes with earlier pages intact, the record keeps the earlier OCR IDs and adds the new ID when it saves more recognized content.
 
-After processing is finished, collect the stage and job manifests into the final vault. Merge includes the vault's existing manifest automatically.
+Without a shared directory, each command records its invocation in `manifest.jsonl` at its output root, or at the vault root for `interlink`. A generated record's YAML `manifest_ref` lists its contributing command IDs in order. Look them up to inspect the revision, effective settings, provider and model, and configuration checksums.
+
+Ship the shared `manifest.jsonl` with the release. For earlier runs that already wrote separate manifests, collect those files with `manifest merge`. You can optionally run `manifest verify` to check a packaged release for missing references and ID conflicts.
 
 ```bash
 archivatorium manifest merge FINAL_VAULT OCR_OUTPUT/manifest.jsonl CLEAN_OUTPUT/manifest.jsonl
 archivatorium manifest verify FINAL_VAULT
 ```
-
-Pass the manifests for the stages and jobs you ran. Ship the merged `manifest.jsonl` at the release root. Verification reports missing references and ID conflicts with the affected Markdown paths.
 
 ## Development
 

@@ -224,9 +224,16 @@ def sanitize(value: Any, secrets: tuple[str, ...], key: str = "") -> Any:
 
 
 class Invocation:
-    def __init__(self, stage: Stage, root: Path, arguments: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        stage: Stage,
+        root: Path,
+        arguments: dict[str, Any],
+        *,
+        manifest_dir: Path | None = None,
+    ) -> None:
         self.stage = stage
-        self.path = root / MANIFEST_NAME
+        self.path = (manifest_dir if manifest_dir is not None else root) / MANIFEST_NAME
         self.arguments = arguments
         self.started_at = datetime.now(UTC).isoformat()
         self.inputs: dict[str, Path | str] = {}

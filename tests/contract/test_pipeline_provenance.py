@@ -70,6 +70,28 @@ def test_clean_unchanged_copy_and_reserved_report(tmp_path):
     assert log.read_bytes() == before
 
 
+def test_shared_manifest_flag_overrides_environment_and_dry_run_writes_no_manifest(tmp_path):
+    source, output, shared, environment = [
+        tmp_path / name for name in ("source", "output", "shared", "environment")
+    ]
+    source.mkdir()
+    (source / "doc.md").write_text("This line will wrap at ten columns.\n")
+    runner = CliRunner()
+    args = ["clean", str(source), str(output), "--width", "10", "--manifest-dir", str(shared)]
+    env = {"ARCHIVATORIUM_MANIFEST_DIR": str(environment)}
+
+    dry_run = runner.invoke(cli, [*args, "--dry-run"], env=env)
+    assert dry_run.exit_code == 0, dry_run.output
+    assert not shared.exists()
+    result = runner.invoke(cli, args, env=env)
+    assert result.exit_code == 0, result.output
+    entry = json.loads((shared / "manifest.jsonl").read_text())
+    assert entry["outputs"]["root"] == str(output)
+    assert entry["arguments"]["manifest_dir"] == str(shared)
+    assert not (output / "manifest.jsonl").exists()
+    assert not environment.exists()
+
+
 def test_einfra_served_identity_in_complete_and_streamed_responses():
     from types import SimpleNamespace
 
