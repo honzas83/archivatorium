@@ -8,6 +8,7 @@ Run the planned acceptance tests after implementation.
 
 ```bash
 uv run pytest tests/integration/test_processing_provenance.py \
+  tests/contract/test_pipeline_provenance.py \
   tests/contract/test_release_manifest.py \
   tests/unit/test_provenance.py
 ```

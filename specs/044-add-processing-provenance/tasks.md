@@ -81,9 +81,9 @@ Each task uses `- [ ] Tnnn [P?] [USn?] Description`. A `[P]` task can run alongs
 
 ## Phase 6 — Polish and cross-cutting validation
 
-- [ ] T026 Document stage manifest locations, OCR preview, document lineage, and release commands in `README.md`. Align the documented test paths and release smoke commands in `specs/044-add-processing-provenance/quickstart.md` with the implementation.
-- [ ] T027 Run the targeted acceptance tests and existing stage regressions listed in `specs/044-add-processing-provenance/quickstart.md`. Check all six requested scenarios and the additional tests for concurrency, redaction, and failed manifest publication.
-- [ ] T028 Run the lint, formatting, complexity, typing, pytest, and coverage checks from `.specify/memory/constitution.md` and `specs/044-add-processing-provenance/quickstart.md`. Fix feature-related failures and verify that commits contain only relevant paths.
+- [X] T026 Document stage manifest locations, OCR preview, document lineage, and release commands in `README.md`. Align the documented test paths and release smoke commands in `specs/044-add-processing-provenance/quickstart.md` with the implementation.
+- [X] T027 Run the targeted acceptance tests and existing stage regressions listed in `specs/044-add-processing-provenance/quickstart.md`. Check all six requested scenarios and the additional tests for concurrency, redaction, and failed manifest publication.
+- [X] T028 Run the lint, formatting, complexity, typing, pytest, and coverage checks from `.specify/memory/constitution.md` and `specs/044-add-processing-provenance/quickstart.md`. Fix feature-related failures and verify that commits contain only relevant paths.
 
 ## Dependencies and execution order
 

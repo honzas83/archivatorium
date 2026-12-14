@@ -288,6 +288,21 @@ archivatorium interlink [OPTIONS] VAULT_DIR
 - `--force`: Regenerate all links, even if they already exist.
 - `--unifications PATH`: Path to custom unification rules YAML.
 
+## Processing provenance
+
+Each real `ocr`, `clean`, and `metadata` run adds an invocation to `OUTPUT_DIR/manifest.jsonl`. Interlinking records its run in `VAULT_DIR/manifest.jsonl`. A generated record's YAML `manifest_ref` lists the contributing command IDs in order. Look up those IDs to inspect the revision, effective settings, provider and model, and configuration checksums.
+
+Use `archivatorium ocr INPUT_DIR OUTPUT_DIR --dry-run` to preview candidate PDFs. Dry runs skip manifest and frontmatter writes. If OCR resumes with earlier pages intact, the record keeps the earlier OCR IDs and adds the new ID when it saves more recognized content.
+
+After processing is finished, collect the stage and job manifests into the final vault. Merge includes the vault's existing manifest automatically.
+
+```bash
+archivatorium manifest merge FINAL_VAULT OCR_OUTPUT/manifest.jsonl CLEAN_OUTPUT/manifest.jsonl
+archivatorium manifest verify FINAL_VAULT
+```
+
+Pass the manifests for the stages and jobs you ran. Ship the merged `manifest.jsonl` at the release root. Verification reports missing references and ID conflicts with the affected Markdown paths.
+
 ## Development
 
 Run quality checks:
