@@ -14,15 +14,15 @@ Each task uses `- [ ] Tnnn [P?] [USn?] Description`. A `[P]` task can run alongs
 
 ## Phase 1 — Setup
 
-- [ ] T001 Confirm the Python environment in `pyproject.toml` and establish a baseline with `tests/integration/test_ocr_cli.py`, `tests/integration/test_metadata_command.py`, and `tests/integration/test_interlink_cli.py`. Identify the existing mock and bilingual fixture paths for reuse.
+- [X] T001 Confirm the Python environment in `pyproject.toml` and establish a baseline with `tests/integration/test_ocr_cli.py`, `tests/integration/test_metadata_command.py`, and `tests/integration/test_interlink_cli.py`. Identify the existing mock and bilingual fixture paths for reuse.
 
 ## Phase 2 — Foundational
 
-- [ ] T002 Specify manifest storage and invocation invariants in `tests/unit/test_provenance.py`. Cover exact schema types, forced ID collision, identical-argument invocations, competing processes on one manifest, write failure, secret redaction, and one publication across worker threads.
-- [ ] T003 [P] Implement the versioned entry model and shared parsing and validation rules in `archivatorium/services/provenance.py`, including strict ID, UTC timestamp, stage, revision, model identity, and configuration digest validation.
-- [ ] T004 [P] Add ordered lineage read and serialization support in `archivatorium/utils/metadata.py`. Distinguish absent or malformed frontmatter provenance and legacy OCR page delimiters. Ensure digits-only IDs round-trip as strings and pass lineage to YAML separately from model metadata.
-- [ ] T005 Implement stable sibling locking, ID allocation and collision retry under lock, and failure-safe manifest publication in `archivatorium/services/provenance.py`. Preserve the existing manifest byte prefix, synchronize the new file and directory, and expose publication errors before records can reference the ID.
-- [ ] T006 Implement the shared invocation context in `archivatorium/services/provenance.py`. Capture callback start in UTC, guard publish-once and model identity across workers, and finalize real invocations that contributed no Markdown. Sanitize canonical supplied arguments and effective settings, compute Git revision or source fingerprint, and provide SHA-256 helpers for configuration bytes actually consumed.
+- [X] T002 Specify manifest storage and invocation invariants in `tests/unit/test_provenance.py`. Cover exact schema types, forced ID collision, identical-argument invocations, competing processes on one manifest, write failure, secret redaction, and one publication across worker threads.
+- [X] T003 [P] Implement the versioned entry model and shared parsing and validation rules in `archivatorium/services/provenance.py`, including strict ID, UTC timestamp, stage, revision, model identity, and configuration digest validation.
+- [X] T004 [P] Add ordered lineage read and serialization support in `archivatorium/utils/metadata.py`. Distinguish absent or malformed frontmatter provenance and legacy OCR page delimiters. Ensure digits-only IDs round-trip as strings and pass lineage to YAML separately from model metadata.
+- [X] T005 Implement stable sibling locking, ID allocation and collision retry under lock, and failure-safe manifest publication in `archivatorium/services/provenance.py`. Preserve the existing manifest byte prefix, synchronize the new file and directory, and expose publication errors before records can reference the ID.
+- [X] T006 Implement the shared invocation context in `archivatorium/services/provenance.py`. Capture callback start in UTC, guard publish-once and model identity across workers, and finalize real invocations that contributed no Markdown. Sanitize canonical supplied arguments and effective settings, compute Git revision or source fingerprint, and provide SHA-256 helpers for configuration bytes actually consumed.
 
 ## Phase 3 — User Story 1 — Trace a generated record (P1, MVP)
 
