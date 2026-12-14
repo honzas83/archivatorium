@@ -1,6 +1,5 @@
 """Merge invocation manifests and verify document lineage in a release."""
 
-import json
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from archivatorium.services.provenance import (
     CommandEntry,
     append_entries,
     atomic_publish,
+    entry_content,
     manifest_lock,
     parse_entry,
 )
@@ -87,9 +87,7 @@ def _check(
 ) -> list[CommandEntry]:
     additions = []
     for identifier, copies in occurrences.items():
-        content = {
-            json.dumps(copy.entry.model_dump(mode="json"), sort_keys=True) for copy in copies
-        }
+        content = {entry_content(copy.entry) for copy in copies}
         root_count = sum(copy.is_root for copy in copies)
         if len(content) != 1 or root_count > 1:
             problem = "conflicting entries" if len(content) != 1 else "duplicate release entries"

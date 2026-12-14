@@ -300,9 +300,11 @@ Run `ocr`, `clean`, `metadata`, and `interlink` as usual. Jobs can keep separate
 
 Use `archivatorium ocr INPUT_DIR OUTPUT_DIR --dry-run` to preview candidate PDFs. Dry runs skip manifest and frontmatter writes. If OCR resumes with earlier pages intact, the record keeps the earlier OCR IDs and adds the new ID when it saves more recognized content.
 
-Without a shared directory, each command records its invocation in `manifest.jsonl` at its output root, including the linked vault produced by `interlink`. A generated record's YAML `manifest_ref` lists its contributing command IDs in order. Look them up to inspect the revision, effective settings, provider and model, and configuration checksums.
+Without a shared directory, each command carries the input's `manifest.jsonl` into its output root and adds its own entry. An existing output manifest keeps its entries, and any missing input entries are appended exactly once. The linked vault therefore includes the full history of the stages that fed it. The input manifest stays intact.
 
-Ship the shared `manifest.jsonl` with the release. For earlier runs that already wrote separate manifests, collect those files with `manifest merge`. You can optionally run `manifest verify` to check a packaged release for missing references and ID conflicts.
+A generated record's YAML `manifest_ref` lists its contributing command IDs in order. Look them up to inspect the revision, effective settings, provider and model, and configuration checksums.
+
+Ship the final `manifest.jsonl` with the release. Use `manifest merge` when assembling independent jobs that did not use a shared manifest. Run `manifest verify` to check a packaged release for missing references and ID conflicts.
 
 ```bash
 archivatorium manifest merge FINAL_VAULT OCR_OUTPUT/manifest.jsonl CLEAN_OUTPUT/manifest.jsonl

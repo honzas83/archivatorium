@@ -9,15 +9,17 @@
 | `archivatorium metadata INPUT_DIR OUTPUT_DIR --hierarchy-file FILE --tags-file FILE` | `OUTPUT_DIR/manifest.jsonl` | Metadata writes an enriched record from its selected source. |
 | `archivatorium interlink IN_DIR OUT_DIR` | `OUT_DIR/manifest.jsonl` | Interlink changes a document, including a change to its language-version links. |
 
-Use either `python archivatorium.py COMMAND IN_DIR OUT_DIR` from the checkout or the installed `archivatorium COMMAND IN_DIR OUT_DIR`. The input and output trees must be separate. Interlink writes linked records and indexes to `OUT_DIR`; to check a no-op, use an already linked vault as the next input. Each stage carries PDFs into `pdf/` beside the corresponding record, including PDFs already staged under `pdf/`. The stage hard-links these files when possible and copies when the filesystem cannot create a hard link. Unchanged Markdown in a staged output is an independent copy. Source manifests stay with their respective invocations unless a shared manifest directory is configured.
+Use either `python archivatorium.py COMMAND IN_DIR OUT_DIR` from the checkout or the installed `archivatorium COMMAND IN_DIR OUT_DIR`. The input and output trees must be separate. Interlink writes linked records and indexes to `OUT_DIR`. To check a no-op, use an already linked vault as the next input. Each stage carries PDFs into `pdf/` beside the corresponding record, including PDFs already staged under `pdf/`. The stage hard-links these files when possible and copies when the filesystem cannot create a hard link. Unchanged Markdown in a staged output is an independent copy.
 
 A non-dry processing invocation appends one entry, including when there are no eligible files or every eligible file is skipped. Help and usage errors before processing begins produce zero entries. A successful entry is available before its ID can appear in Markdown, and a publication failure stops attributed writes and causes a CLI error. Independent invocations with identical arguments get different IDs. One invocation with many workers shares one ID.
 
 All four commands accept `--manifest-dir DIRECTORY` or the `ARCHIVATORIUM_MANIFEST_DIR` environment variable to append directly to `DIRECTORY/manifest.jsonl`. An explicit option takes precedence. Document output locations follow the normal stage arguments. Parallel jobs that use the same release directory coordinate through its manifest lock and can ship that manifest directly.
 
+Before writing stage outputs, the command carries forward any `IN_DIR/manifest.jsonl` entries to the selected manifest destination. It copies the input manifest when starting a new history and otherwise appends missing entries in input order. Existing entries stay intact. Identical entries are deduplicated and conflicting IDs stop the stage with an error. When both paths refer to the shared manifest, the stage appends its new invocation to that same log.
+
 `--dry-run` writes neither manifest entries nor frontmatter. The new OCR preview discovers candidate PDFs without contacting a model or writing OCR output. Existing clean dry-run reporting can still write its existing frequency report and filtered-line sidecar under its current options.
 
-The metadata mirroring pass reserves `manifest.jsonl` and the manifest writer's lock and temporary names so provenance files from another stage cannot become output file copies or hard links. Markdown copied unchanged carries its existing frontmatter verbatim. Clean's diagnostics and document indexes are ancillary outputs. The contribution contract covers the generated records.
+Generic asset mirroring leaves manifest files, locks, and temporary artifacts to the provenance writer. Markdown copied unchanged carries its existing frontmatter verbatim. Clean's diagnostics and document indexes are ancillary outputs. The contribution contract covers the generated records.
 
 ## Effective settings
 

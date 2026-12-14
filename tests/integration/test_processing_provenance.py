@@ -90,9 +90,16 @@ def test_fresh_processing_and_clean_lineage(
         assert not (cleaned / "manifest.jsonl").exists()
         run("manifest", "verify", release)
     else:
-        ocr_entry, clean = entries(ocr)[0], entries(cleaned)[0]
-        metadata = entries(vault)[0]
-        interlink = entries(release)[0]
+        ocr_entry, clean = entries(cleaned)
+        assert entries(ocr) == [ocr_entry]
+        assert entries(vault) == entries(release)[:-1]
+        _, metadata, interlink = entries(release)
+        assert (
+            (release / "manifest.jsonl")
+            .read_bytes()
+            .startswith((vault / "manifest.jsonl").read_bytes())
+        )
+        run("manifest", "verify", release)
     assert (vault / f"{ENGLISH}.md").read_bytes() == metadata_before
     source_pdf = pdf / f"{ENGLISH}.pdf"
     for stage in (ocr, cleaned, vault, release):
@@ -156,15 +163,16 @@ def test_interrupted_ocr_resume_and_metadata_regeneration(
         run(*args)
         run("interlink", vault, release)
         before_noop = final.read_bytes()
-        metadata_id = entries(vault)[0]["command_id"]
-        interlink_id = entries(release)[0]["command_id"]
+        metadata_id = entries(vault)[-1]["command_id"]
+        interlink_id = entries(release)[-1]["command_id"]
         assert read_lineage(final.read_text()) == [first_id, second_id, metadata_id, interlink_id]
         run("interlink", release, repeat)
         assert (repeat / final.name).read_bytes() == before_noop
         assert final.read_bytes() == before_noop
-        assert entries(repeat)[0]["command_id"] != interlink_id
+        assert entries(repeat)[:-1] == entries(release)
+        assert entries(repeat)[-1]["command_id"] != interlink_id
+        run("manifest", "verify", repeat)
 
-        run("manifest", "merge", release, ocr / "manifest.jsonl", vault / "manifest.jsonl")
         run("manifest", "verify", release)
         rows = {row["command_id"]: row["stage"] for row in entries(release)}
         assert [rows[ref] for ref in read_lineage(final.read_text())] == [
@@ -202,7 +210,7 @@ def test_legacy_and_dry_runs(tmp_path, monkeypatch, hierarchy_file, useful_tags_
     record = vault / legacy.name
     assert read_lineage((release / legacy.name).read_text()) == [
         entries(vault)[0]["command_id"],
-        entries(release)[0]["command_id"],
+        entries(release)[-1]["command_id"],
     ]
     assert read_lineage(legacy.read_text()) == []
     before = record.read_bytes(), (vault / "manifest.jsonl").read_bytes()

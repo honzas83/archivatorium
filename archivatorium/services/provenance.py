@@ -116,6 +116,25 @@ def parse_manifest(raw: bytes, location: str) -> list[CommandEntry]:
     return entries
 
 
+def entry_content(entry: CommandEntry) -> str:
+    """Compare entries independently of JSON formatting and object key order."""
+    return json.dumps(entry.model_dump(mode="json"), sort_keys=True)
+
+
+def _unique_entries(raw: bytes, path: Path) -> dict[str, CommandEntry]:
+    entries: dict[str, CommandEntry] = {}
+    positions: dict[str, int] = {}
+    for line, entry in enumerate(parse_manifest(raw, str(path)), 1):
+        identifier = entry.command_id
+        if identifier in positions:
+            raise ProvenanceError(
+                f"Duplicate command ID {identifier} at {path}:{positions[identifier]} and {path}:{line}"
+            )
+        entries[identifier] = entry
+        positions[identifier] = line
+    return entries
+
+
 def is_manifest_artifact(path: Path) -> bool:
     return path.name == MANIFEST_NAME or path.name.startswith(PRIVATE_PREFIX)
 
@@ -191,6 +210,33 @@ def append_entries(original: bytes, entries: list[CommandEntry]) -> bytes:
     )
 
 
+def carry_manifest(source: Path, destination: Path) -> None:
+    if source.resolve() == destination.resolve():
+        return
+    try:
+        incoming = read_existing(source)
+        if not incoming:
+            return
+        inherited = _unique_entries(incoming, source)
+        with manifest_lock(destination):
+            original = read_existing(destination)
+            existing = _unique_entries(original, destination)
+            additions = []
+            for identifier, entry in inherited.items():
+                previous = existing.get(identifier)
+                if previous is None:
+                    additions.append(entry)
+                elif entry_content(previous) != entry_content(entry):
+                    raise ProvenanceError(
+                        f"Conflicting command ID {identifier} in {source} and {destination}"
+                    )
+            if additions:
+                updated = append_entries(original, additions) if original else incoming
+                atomic_publish(destination, updated)
+    except OSError as exc:
+        raise ProvenanceError(f"Could not carry manifest from {source} to {destination}") from exc
+
+
 def safe_endpoint(value: str) -> str:
     try:
         parts = urlsplit(value if "://" in value else f"//{value}")
@@ -247,6 +293,10 @@ class Invocation:
         self._id: str | None = None
         self._error: ProvenanceError | None = None
 
+    def begin(self, input_dir: Path) -> None:
+        carry_manifest(input_dir / MANIFEST_NAME, self.path)
+        self.active = True
+
     def configuration(self, role: str, path: Path, data: bytes) -> None:
         self.config_files.append(
             ConfigurationFile(role=role, path=str(path.absolute()), sha256=digest(data))
@@ -290,10 +340,7 @@ class Invocation:
     def _publish(self) -> str:
         with manifest_lock(self.path):
             original = read_existing(self.path)
-            entries = parse_manifest(original, str(self.path))
-            ids = {entry.command_id for entry in entries}
-            if len(ids) != len(entries):
-                raise ProvenanceError("Duplicate command IDs in destination manifest")
+            ids = _unique_entries(original, self.path)
             while (new_id := token_hex(6)) in ids:
                 pass
             entry = CommandEntry(

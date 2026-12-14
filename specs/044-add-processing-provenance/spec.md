@@ -70,6 +70,7 @@ An operator can run every processing stage with the same input and output argume
 3. **Given** a metadata directory containing an unlinked pair, **when** interlinking writes to a separate release directory, **then** only the release records contain new links and interlink provenance. Processing that linked release into a new output preserves the document bytes and references when no linking changes are needed.
 4. **Given** equal or overlapping input and output trees, **when** processing is requested, **then** the command stops before writing records, PDFs, or an invocation entry.
 5. **Given** two jobs using the same final manifest directory, **when** they process documents in separate output directories, **then** both append directly to the single release manifest and their references resolve there.
+6. **Given** a sequence of stages with distinct input and output directories and default manifest locations, **when** each stage uses the preceding stage's output, **then** the final output manifest resolves every record reference. Each stage preserves the input manifest and appends only entries that are new to its destination.
 
 ### Edge Cases
 
@@ -79,6 +80,7 @@ An operator can run every processing stage with the same input and output argume
 - Legacy partial OCR contains pages whose earlier invocation is unknown. A resume carries forward any known IDs and records its own contribution without inventing an ID for those pages.
 - A parallel-job ID conflict is a verification failure even if currently unreferenced. Its diagnostic can identify both source entries without a record path.
 - If the filesystem cannot make a PDF hard link, the stage copies the PDF. An existing output PDF with different contents is reported and preserved.
+- An input manifest and the destination manifest can share invocation IDs. Identical entries remain single entries. If their contents conflict, processing stops before writing records and reports the ID and both manifest locations.
 
 ## Requirements *(mandatory)*
 
@@ -99,6 +101,7 @@ An operator can run every processing stage with the same input and output argume
 - **FR-013** Processing MUST use distinct, non-overlapping input and output trees, keep source Markdown bytes intact, and write transformed Markdown, indexes, and ancillary output outside the input tree. Markdown staged unchanged MUST be copied independently of its source.
 - **FR-014** Each stage MUST carry source PDFs to the output, preserving relative collection directories and placing PDFs in `pdf/` beside the corresponding Markdown. Already-staged PDFs MUST reuse that layout. PDFs MUST be hard-linked when supported, with a copy fallback when hard links are unavailable. Different PDF contents at the same target MUST be reported without overwriting the existing PDF.
 - **FR-015** The four commands MUST support a common release manifest directory independently of their document output directories. Parallel jobs that share this directory MUST append directly to the same `manifest.jsonl`. Merge remains available for releases assembled from separate manifests.
+- **FR-016** Before staging records, each real invocation MUST carry the entries from `IN_DIR/manifest.jsonl`, when present, into its destination manifest without changing the source. It MUST preserve existing destination entries, deduplicate identical entries across the two manifests, and report conflicting IDs without overwriting either history. A shared manifest that already serves as both input and destination is already current.
 
 ### Key Entities *(include if feature involves data)*
 

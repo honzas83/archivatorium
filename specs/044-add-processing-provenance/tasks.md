@@ -90,6 +90,7 @@ Each task uses `- [ ] Tnnn [P?] [USn?] Description`. A `[P]` task can run alongs
 - [X] T029 [US4] Provide the checkout launcher in `archivatorium.py` and require separate input and output trees for all four stages in `archivatorium/cli.py`.
 - [X] T030 [US4] Carry PDFs through a single `pdf/` level and copy unchanged Markdown independently in `archivatorium/utils/files.py`. Use the shared staging behavior in `archivatorium/cli.py`, `archivatorium/core.py`, and `archivatorium/processor_metadata.py`.
 - [X] T031 [US4] Write linked records and fresh indexes to the target vault in `archivatorium/cli.py`, `archivatorium/services/interlinking_service.py`, and `archivatorium/services/indexing_service.py`. Verify input preservation and PDF staging in `tests/integration/test_processing_provenance.py`, `tests/integration/test_interlink_cli.py`, and `tests/integration/test_mirroring.py`.
+- [X] T032 [US4] Carry prior invocation entries into the stage manifest before writing records in `archivatorium/services/provenance.py` and `archivatorium/cli.py`. Check conflict handling, repeat runs, and final release verification in `tests/contract/test_pipeline_provenance.py` and `tests/integration/test_processing_provenance.py`.
 
 ## Dependencies and execution order
 

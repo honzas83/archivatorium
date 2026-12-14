@@ -112,3 +112,69 @@ def test_einfra_served_identity_in_complete_and_streamed_responses():
     different = SimpleNamespace(model="other-version", choices=[])
     with pytest.raises(LLMError, match="Inconsistent stream model identity"):
         EinfraTransport._parse_stream([reply, different], "configured-alias")
+
+
+def test_stage_carries_upstream_history_and_preserves_output_prefix(tmp_path):
+    source, output = tmp_path / "source", tmp_path / "output"
+    upstream_id = provenance.Invocation("ocr", source, {}).persist()
+    upstream_log = source / "manifest.jsonl"
+    original = upstream_log.read_bytes()
+    (source / "record.md").write_text(
+        f"---\nmanifest_ref: ['{upstream_id}']\n---\nA sentence to wrap at ten columns.\n"
+    )
+    runner = CliRunner()
+    cmd = ["clean", str(source), str(output), "--width", "10"]
+    assert runner.invoke(cli, [*cmd, "--dry-run"]).exit_code == 0
+    target_log = output / "manifest.jsonl"
+    assert not target_log.exists()
+    assert runner.invoke(cli, cmd).exit_code == 0
+    assert target_log.read_bytes().startswith(original)
+    prefix = target_log.read_bytes()
+    other_upstream_id = provenance.Invocation("ocr", source, {}).persist()
+    upstream_after = upstream_log.read_bytes()
+    assert runner.invoke(cli, cmd).exit_code == 0
+    current = target_log.read_bytes()
+    assert current.startswith(prefix)
+    assert upstream_log.read_bytes() == upstream_after
+    entries = provenance.parse_manifest(current, str(target_log))
+    assert [entry.stage for entry in entries] == ["ocr", "clean", "ocr", "clean"]
+    assert entries[0].command_id == upstream_id
+    assert entries[2].command_id == other_upstream_id
+    assert runner.invoke(cli, ["manifest", "verify", str(output)]).exit_code == 0
+
+
+def test_conflicting_upstream_manifest_protects_existing_output(tmp_path):
+    source, output = tmp_path / "source", tmp_path / "output"
+    identifier = provenance.Invocation("ocr", source, {}).persist()
+    (source / "record.md").write_text("A sentence to wrap at ten columns.\n")
+    output.mkdir()
+    target_log = output / "manifest.jsonl"
+    source_log = source / "manifest.jsonl"
+    conflicting = json.loads(source_log.read_bytes())
+    conflicting["settings"]["dpi"] = 42
+    original = (json.dumps(conflicting) + "\n").encode()
+    target_log.write_bytes(original)
+
+    result = CliRunner().invoke(cli, ["clean", str(source), str(output), "--width", "10"])
+    assert result.exit_code == 1
+    assert f"Conflicting command ID {identifier}" in result.output
+    assert str(source_log) in result.output and str(target_log) in result.output
+    assert target_log.read_bytes() == original
+    assert not (output / "record.md").exists()
+
+
+def test_shared_manifest_imports_existing_input_history(tmp_path):
+    source, output, shared = [tmp_path / name for name in ("source", "output", "shared")]
+    identifier = provenance.Invocation("ocr", source, {}).persist()
+    upstream = source / "manifest.jsonl"
+    original = upstream.read_bytes()
+    (source / "record.md").write_text(
+        f"---\nmanifest_ref: ['{identifier}']\n---\nA sentence to wrap at ten columns.\n"
+    )
+    result = CliRunner().invoke(
+        cli, ["clean", str(source), str(output), "--width", "10", "--manifest-dir", str(shared)]
+    )
+    assert result.exit_code == 0, result.output
+    assert (shared / "manifest.jsonl").read_bytes().startswith(original)
+    assert upstream.read_bytes() == original
+    assert not (output / "manifest.jsonl").exists()

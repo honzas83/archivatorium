@@ -274,7 +274,7 @@ def clean(  # noqa: PLR0913
     if is_manifest_artifact(report.resolve()):
         raise click.UsageError("The frequency report cannot use a reserved manifest filename")
     if invocation is not None:
-        invocation.active = True
+        invocation.begin(input_dir)
         if filter_file is not None:
             invocation.inputs["filter"] = filter_file
         invocation.outputs["frequency_report"] = report
@@ -425,7 +425,7 @@ def metadata(  # noqa: PLR0913
     )
 
     if invocation is not None:
-        invocation.active = True
+        invocation.begin(input_dir)
     if template_dir.exists() and not dry_run:
         initialize_vault_from_template(template_dir, output_dir, invocation)
 
@@ -576,7 +576,7 @@ def interlink(
     """Stage a linked vault and generate indices and metadata exports in OUT_DIR."""
 
     if invocation is not None:
-        invocation.active = True
+        invocation.begin(input_dir)
     copied = None
     if not dry_run:
         try:
@@ -814,7 +814,7 @@ def ocr(  # noqa: PLR0913
                 model_think=model_think if mode == "qwen38" else profile.think,
                 page_header=not no_page_header,
             )
-            invocation.active = True
+            invocation.begin(input_dir)
 
         def build_ocr_engine() -> OCREngine:
             return OCREngine(
