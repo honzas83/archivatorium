@@ -1,8 +1,11 @@
 import logging
+import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import wraps
 from pathlib import Path
 from time import perf_counter
-from typing import cast
+from typing import Any, cast
 
 import click
 
@@ -11,10 +14,11 @@ from archivatorium.data_model import ProcessingConfig
 from archivatorium.processor_metadata import MetadataProcessor
 from archivatorium.services.indexing_service import IndexEntry, IndexingService
 from archivatorium.services.interlinking_service import InterlinkingService
-from archivatorium.services.llm_budget import SizingError
+from archivatorium.services.llm_budget import DOCUMENT_TOKEN_LIMIT, SizingError
 from archivatorium.services.llm_client import LLMClient, LLMError
 from archivatorium.services.llm_factory import (
     LLMCommand,
+    ModelConnection,
     ProviderName,
     ProviderSelection,
     build_llm_client,
@@ -23,6 +27,13 @@ from archivatorium.services.llm_factory import (
     validate_ocr_configuration,
 )
 from archivatorium.services.ollama_client import OllamaClient
+from archivatorium.services.provenance import (
+    Invocation,
+    ProvenanceError,
+    Stage,
+    is_manifest_artifact,
+)
+from archivatorium.services.release_manifest import inspect_release
 from archivatorium.services.tagging_service import TaggingService
 from archivatorium.services.windowing_service import SlidingWindowService
 from archivatorium.utils.files import initialize_vault_from_template
@@ -36,6 +47,69 @@ from archivatorium.utils.model_think import (
 )
 
 logger = logging.getLogger("archivatorium.cli")
+
+
+def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[..., None]]:
+    def decorate(callback: Callable[..., None]) -> Callable[..., None]:
+        @wraps(callback)
+        def run(**parameters: Any) -> None:
+            if parameters.get("dry_run"):
+                callback(**parameters, invocation=None)
+                return
+            context = click.get_current_context()
+            supplied = {
+                name: value
+                for name, value in parameters.items()
+                if context.get_parameter_source(name) == click.core.ParameterSource.COMMANDLINE
+            }
+            root = parameters["vault_dir" if stage == "interlink" else "output_dir"]
+            invocation = Invocation(stage, root, supplied)
+            invocation.inputs["root"] = parameters.get("input_dir", root)
+            invocation.settings.update(
+                {
+                    key: value
+                    for key, value in parameters.items()
+                    if key
+                    not in {
+                        "input_dir",
+                        "output_dir",
+                        "vault_dir",
+                        "dry_run",
+                        "user",
+                        "password",
+                        "llm_api_key_file",
+                        "host",
+                        "llm_base_url",
+                    }
+                }
+            )
+            try:
+                try:
+                    callback(**parameters, invocation=invocation)
+                finally:
+                    if invocation.active:
+                        invocation.persist()
+            except ProvenanceError as exc:
+                raise click.ClickException(str(exc)) from None
+
+        return run
+
+    return decorate
+
+
+def _record_model(invocation: Invocation, connection: ModelConnection) -> None:
+    invocation.model = {
+        "provider": connection.provider,
+        "requested_model_id": connection.model,
+        "served_model_id": None,
+        "identity_source": None,
+    }
+    endpoint = connection.endpoint
+    if connection.provider == "ollama" and endpoint is None:
+        endpoint = os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
+    invocation.settings.update(model=connection.model, endpoint=endpoint)
+    if connection.secret:
+        invocation.secrets += (connection.secret,)
 
 
 def _validate_num_predict(
@@ -130,6 +204,7 @@ def cli(verbose: bool) -> None:
     type=click.Path(path_type=Path),
     help="Path to a text file containing phrases to filter out.",
 )
+@_audit_command("clean")
 def clean(  # noqa: PLR0913
     input_dir: Path,
     output_dir: Path,
@@ -140,6 +215,7 @@ def clean(  # noqa: PLR0913
     frequency_file: Path,
     docx: Path | None,
     filter_file: Path | None,
+    invocation: Invocation | None = None,
 ) -> None:
     """Post-process OCR Markdown files (wrapping, filtering boilerplate)."""
     config = ProcessingConfig(
@@ -153,7 +229,17 @@ def clean(  # noqa: PLR0913
         docx_output_dir=docx,
         filter_file_path=filter_file,
     )
-    run_processing(config)
+    report = output_dir / frequency_file if frequency_file.parent == Path(".") else frequency_file
+    if is_manifest_artifact(report.resolve()):
+        raise click.UsageError("The frequency report cannot use a reserved manifest filename")
+    if invocation is not None:
+        invocation.active = True
+        if filter_file is not None:
+            invocation.inputs["filter"] = filter_file
+        invocation.outputs["frequency_report"] = report
+        if docx is not None:
+            invocation.outputs["docx"] = docx
+    run_processing(config, invocation)
 
 
 @cli.command()
@@ -222,6 +308,7 @@ def clean(  # noqa: PLR0913
     help="Maximum Markdown metadata jobs processed in parallel.",
 )
 @click.option("--host", help="Ollama server URL.")
+@_audit_command("metadata")
 def metadata(  # noqa: PLR0913
     input_dir: Path,
     output_dir: Path,
@@ -241,6 +328,7 @@ def metadata(  # noqa: PLR0913
     dry_run: bool,
     concurrency: int,
     host: str | None = None,
+    invocation: Invocation | None = None,
 ) -> None:
     """Extract metadata using the selected LLM and generate archival Markdown."""
     try:
@@ -255,18 +343,27 @@ def metadata(  # noqa: PLR0913
             )
         )
         llm_client = build_llm_client(connection, ollama_client_factory=OllamaClient)
-        budget_policy = build_metadata_budget(llm_client, connection.model, llm_tokenizer_file)
+        budget_policy = build_metadata_budget(
+            llm_client, connection.model, llm_tokenizer_file, invocation
+        )
     except (LLMError, SizingError) as exc:
         raise click.UsageError(str(exc)) from exc
 
     resolved_model = connection.model
     effective_vault_root = vault_root or output_dir
     effective_pdf_dir = pdf_dir or output_dir
+    if invocation is not None:
+        _record_model(invocation, connection)
+        cast(LLMClient | OllamaClient, llm_client).response_observer = invocation.observe_model
+        invocation.inputs.update(pdf=effective_pdf_dir, taxonomy=hierarchy_file, tags=tags_file)
+        invocation.outputs["vault"] = effective_vault_root
+        invocation.settings.update(
+            temperature=0,
+            document_token_limit=DOCUMENT_TOKEN_LIMIT if budget_policy is not None else None,
+            token_counter="local" if llm_tokenizer_file else "conservative",
+        )
 
     template_dir = Path("obsidian_template")
-    if template_dir.exists() and not dry_run:
-        initialize_vault_from_template(template_dir, output_dir)
-
     windowing_service = SlidingWindowService(load_encoding=budget_policy is None)
     tagging_service = TaggingService(
         ollama_client=llm_client,
@@ -276,7 +373,13 @@ def metadata(  # noqa: PLR0913
         model_name=resolved_model,
         model_think=model_think,
         budget_policy=budget_policy,
+        invocation=invocation,
     )
+
+    if invocation is not None:
+        invocation.active = True
+    if template_dir.exists() and not dry_run:
+        initialize_vault_from_template(template_dir, output_dir, invocation)
 
     processor = MetadataProcessor(
         ollama_client=llm_client,
@@ -289,6 +392,7 @@ def metadata(  # noqa: PLR0913
         citekey_mode=citekey_mode,
         model_think=model_think,
         budget_policy=budget_policy,
+        invocation=invocation,
     )
     processor.preflight_scan()
 
@@ -421,12 +525,20 @@ def obsidian(input_dir: Path, output_dir: Path, mask: str, template_dir: Path) -
     type=click.Path(exists=True, path_type=Path),
     help="Path to custom unification rules YAML.",
 )
+@_audit_command("interlink")
 def interlink(
-    vault_dir: Path, dry_run: bool, verbose: bool, force: bool, unifications: Path | None
+    vault_dir: Path,
+    dry_run: bool,
+    verbose: bool,
+    force: bool,
+    unifications: Path | None,
+    invocation: Invocation | None = None,
 ) -> None:
     """Post-processes a generated Obsidian vault in-place to interlink documents, generate indices, and export metadata."""
 
-    service = InterlinkingService(vault_dir, unifications_path=unifications)
+    if invocation is not None:
+        invocation.active = True
+    service = InterlinkingService(vault_dir, unifications_path=unifications, invocation=invocation)
 
     click.echo(f"Scanning vault: {vault_dir}")
     service.discover()
@@ -542,6 +654,10 @@ def interlink(
     is_flag=True,
     help="Do not include Page headers in the output.",
 )
+@click.option(
+    "--dry-run", is_flag=True, help="List candidate PDFs without model calls or output writes."
+)
+@_audit_command("ocr")
 def ocr(  # noqa: PLR0913
     input_dir: Path,
     output_dir: Path,
@@ -563,12 +679,24 @@ def ocr(  # noqa: PLR0913
     dpi: int,
     concurrency: int,
     no_page_header: bool,
+    dry_run: bool = False,
+    invocation: Invocation | None = None,
 ) -> None:
     """OCR multipage PDF files using the selected vision model."""
+    if dry_run:
+        for path in _ocr_inputs(input_dir):
+            click.echo(f"[DRY-RUN] Would OCR {path.relative_to(input_dir)}")
+        return
+
     started_at = perf_counter()
     overall_attempted_pages = 0
     try:
-        from archivatorium.ocr_engine import OCREngine
+        from archivatorium.ocr_engine import (
+            OCR_CONTEXT_TOKENS,
+            InferenceOverrides,
+            OCREngine,
+            resolve_ocr_mode,
+        )
 
         try:
             connection = resolve_connection(
@@ -601,6 +729,38 @@ def ocr(  # noqa: PLR0913
         except LLMError as exc:
             raise click.UsageError(str(exc)) from exc
 
+        if invocation is not None:
+            _record_model(invocation, connection)
+            if connection.provider == "ollama":
+                invocation.secrets += (
+                    user or os.environ.get("OLLAMA_USER", ""),
+                    password or os.environ.get("OLLAMA_PASSWORD", ""),
+                )
+            profile = resolve_ocr_mode(mode)
+            effective = (
+                profile.default_options()
+                | InferenceOverrides(
+                    temperature, top_p, top_k, repeat_penalty, repeat_last_n, num_predict
+                ).explicit_options()
+            )
+            if connection.provider == "e-infra":
+                from archivatorium.services.einfra_client import EINFRA_OCR_OUTPUT_TOKENS
+
+                effective = {
+                    "max_completion_tokens": effective.get("num_predict")
+                    or EINFRA_OCR_OUTPUT_TOKENS,
+                    **{key: effective[key] for key in ("temperature", "top_p") if key in effective},
+                }
+            else:
+                effective["num_ctx"] = OCR_CONTEXT_TOKENS
+            invocation.settings.update(
+                generation_options=effective,
+                previous_page_context=profile.include_previous_page_context,
+                model_think=model_think if mode == "qwen38" else profile.think,
+                page_header=not no_page_header,
+            )
+            invocation.active = True
+
         def build_ocr_engine() -> OCREngine:
             return OCREngine(
                 host=connection.endpoint,
@@ -617,13 +777,13 @@ def ocr(  # noqa: PLR0913
                 num_predict=num_predict,
                 model_think=model_think,
                 llm_client=llm_client,
+                invocation=invocation,
             )
 
         engine = build_ocr_engine() if concurrency == 1 else None
 
         # Recursively find pdf files
-        pdf_files = sorted(list(input_dir.rglob("*")))
-        pdf_files = [f for f in pdf_files if f.is_file() and f.suffix.lower() == ".pdf"]
+        pdf_files = _ocr_inputs(input_dir)
 
         if not pdf_files:
             click.echo(f"No PDF files found in {input_dir}")
@@ -685,6 +845,46 @@ def ocr(  # noqa: PLR0913
                 parallel_bar.update(1)
     finally:
         _log_ocr_overall_timing(started_at, overall_attempted_pages)
+
+
+def _ocr_inputs(input_dir: Path) -> list[Path]:
+    return sorted(
+        path for path in input_dir.rglob("*") if path.suffix.lower() == ".pdf" and path.is_file()
+    )
+
+
+@cli.group()
+def manifest() -> None:
+    """Collect and verify release provenance."""
+
+
+@manifest.command("merge")
+@click.argument("release_root", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.argument(
+    "source_manifest", nargs=-1, required=True, type=click.Path(dir_okay=False, path_type=Path)
+)
+def merge_manifest(release_root: Path, source_manifest: tuple[Path, ...]) -> None:
+    """Merge completed SOURCE_MANIFEST files into RELEASE_ROOT."""
+    _release_manifest_result(release_root, source_manifest)
+
+
+@manifest.command("verify")
+@click.argument("release_root", type=click.Path(exists=True, file_okay=False, path_type=Path))
+def verify_manifest(release_root: Path) -> None:
+    """Verify all Markdown references against the release-root manifest."""
+    _release_manifest_result(release_root)
+
+
+def _release_manifest_result(root: Path, sources: tuple[Path, ...] = ()) -> None:
+    try:
+        result = inspect_release(root, sources)
+    except OSError:
+        raise click.ClickException(f"Cannot access release manifest in {root}") from None
+    if result.findings:
+        for finding in result.findings:
+            click.echo(finding, err=True)
+        raise click.exceptions.Exit(1)
+    click.echo(f"Verified {result.entries} command entries and {result.references} references.")
 
 
 def main() -> None:

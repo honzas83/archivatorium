@@ -3,6 +3,7 @@ import textwrap
 from pathlib import Path
 
 from archivatorium.data_model import FrequencyEntry, ProcessingConfig
+from archivatorium.services.provenance import Invocation
 from archivatorium.utils.nlp import get_word_set
 
 
@@ -35,18 +36,17 @@ class FrequencyStore:
         entry.verbatim_counts[stripped] = entry.verbatim_counts.get(stripped, 0) + 1
 
 
-def load_filter_list(filter_file_path: Path | None) -> set[frozenset[str]]:
+def load_filter_list(
+    filter_file_path: Path | None, invocation: Invocation | None = None
+) -> set[frozenset[str]]:
     """Load and normalize filter patterns from a file."""
     if not filter_file_path or not filter_file_path.exists():
         return set()
 
-    filters = set()
-    with open(filter_file_path, encoding="utf-8") as f:
-        for line in f:
-            words = get_word_set(line)
-            if words:
-                filters.add(words)
-    return filters
+    raw = filter_file_path.read_bytes()
+    if invocation is not None:
+        invocation.configuration("clean_filter", filter_file_path, raw)
+    return {words for line in raw.decode("utf-8").splitlines() if (words := get_word_set(line))}
 
 
 def should_protect_line(line: str, protected_prefixes: list[str]) -> bool:

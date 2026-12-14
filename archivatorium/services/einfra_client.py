@@ -232,7 +232,17 @@ class EinfraTransport:
         visible_parts: list[str] = []
         finish_reason: str | None = None
         request_id: str | None = None
+        served_model: str | None = None
         for chunk in stream:
+            reported_model = getattr(chunk, "model", None)
+            if isinstance(reported_model, str) and reported_model:
+                if served_model is not None and served_model != reported_model:
+                    raise LLMError(
+                        LLMErrorCategory.INVALID_REQUEST,
+                        "Inconsistent stream model identity",
+                        retryable=False,
+                    )
+                served_model = reported_model
             request_id = getattr(chunk, "id", request_id)
             choices = getattr(chunk, "choices", [])
             if not choices:
@@ -271,6 +281,7 @@ class EinfraTransport:
             visible_text=visible_text,
             finish_state=CompletionState.COMPLETE,
             provider_request_id=request_id,
+            served_model_id=served_model,
         )
 
     @staticmethod
@@ -348,9 +359,11 @@ class EinfraTransport:
                 for name in ("prompt_tokens", "completion_tokens", "total_tokens")
                 if isinstance((value := getattr(usage_object, name, None)), int)
             }
+        served = getattr(response, "model", None)
         return ModelResponse(
             visible_text=content,
             finish_state=CompletionState.COMPLETE,
             usage=usage,
             provider_request_id=getattr(response, "id", None),
+            served_model_id=served if isinstance(served, str) else None,
         )

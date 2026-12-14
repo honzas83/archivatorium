@@ -22,14 +22,18 @@ GENERATED_SUPPORT_DIR_PARTS = {
 }
 
 
+_FRONTMATTER_START = re.compile(r"^---[ \t]*\r?\n")
+_LEGACY_OCR_START = re.compile(r"^---[ \t]*\r?\n\s*# Page [0-9]+(?:\s|$)")
+_FRONTMATTER = re.compile(r"^---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL)
+_PROVENANCE_KEY = re.compile(r"""(?:^|[\s{,])["']?manifest_ref["']?\s*:""")
+
+
 def split_frontmatter(content: str) -> tuple[dict[str, Any], str, str]:
     """Return parsed YAML, its original prefix, and the untouched Markdown body."""
-    if not re.match(r"^---[ \t]*\r?\n", content) or re.match(
-        r"^---[ \t]*\r?\n\s*# Page [0-9]+(?:\s|$)", content
-    ):
+    if not _FRONTMATTER_START.match(content) or _LEGACY_OCR_START.match(content):
         return {}, "", content
 
-    match = re.match(r"^---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", content, re.MULTILINE | re.DOTALL)
+    match = _FRONTMATTER.match(content)
     if match is not None:
         try:
             metadata = yaml.safe_load(match[1])
@@ -46,13 +50,30 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 
 
 def read_lineage(content: str) -> list[str]:
-    metadata, prefix, _ = split_frontmatter(content)
-    if not prefix and re.match(r"^---[ \t]*\r?\n", content):
-        candidate = re.split(r"^---[ \t]*$", content, maxsplit=2, flags=re.MULTILINE)[1]
-        if re.search(r"""^\s*["']?manifest_ref["']?\s*:""", candidate, re.MULTILINE):
-            raise ValueError("malformed provenance frontmatter")
-    if "manifest_ref" not in metadata:
+    if not (start := _FRONTMATTER_START.match(content)) or _LEGACY_OCR_START.match(content):
         return []
+    match = _FRONTMATTER.match(content)
+    if match is None:
+        if _PROVENANCE_KEY.search(content[start.end() :]):
+            raise ValueError("unclosed provenance frontmatter")
+        return []
+
+    block = match[1]
+    try:
+        metadata = yaml.safe_load(block)
+        if not isinstance(metadata, dict) or "manifest_ref" not in metadata:
+            return []
+        mapping = yaml.compose(block, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        if _PROVENANCE_KEY.search(block):
+            raise ValueError("malformed provenance frontmatter") from exc
+        return []
+    if (
+        isinstance(mapping, yaml.MappingNode)
+        and sum(key.value == "manifest_ref" for key, _value in mapping.value) > 1
+    ):
+        raise ValueError("duplicate manifest_ref field")
+
     refs = metadata["manifest_ref"]
     if (
         not isinstance(refs, list)

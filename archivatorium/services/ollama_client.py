@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
 from ollama import Client
@@ -159,15 +159,19 @@ class OllamaTransport:
             if not content and isinstance(response, dict):
                 content = response.get("message", {}).get("content", "")
         prompt_tokens = positive_int(_field(response, "prompt_eval_count")) if budgeted else None
+        served = _field(response, "model")
         return ModelResponse(
             visible_text=content or "",
             finish_state=CompletionState.COMPLETE,
             usage={"prompt_tokens": prompt_tokens} if prompt_tokens is not None else None,
+            served_model_id=served if isinstance(served, str) else None,
         )
 
 
 class OllamaClient:
     """Historical structured-client API retained for existing callers."""
+
+    response_observer: Callable[[str | None], None] | None = None
 
     def __init__(self, model: str = "gemma4:26b", host: str | None = None):
         self.model = model
@@ -189,6 +193,7 @@ class OllamaClient:
         **kwargs: Any,
     ) -> T:
         facade = LLMClient(OllamaTransport(self.client), self.model)
+        facade.response_observer = self.response_observer
         return facade.extract_structured(
             prompt,
             schema,

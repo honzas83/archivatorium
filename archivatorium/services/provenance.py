@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -15,7 +16,7 @@ from threading import Lock
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 MANIFEST_NAME = "manifest.jsonl"
 PRIVATE_PREFIX = ".manifest.jsonl."
@@ -86,8 +87,23 @@ class CommandEntry(BaseModel):
         return value
 
 
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def _invalid_constant(_: str) -> None:
+    raise ValueError("invalid JSON number")
+
+
 def parse_entry(raw: bytes) -> CommandEntry:
-    return CommandEntry.model_validate_json(raw)
+    return CommandEntry.model_validate(
+        json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_invalid_constant
+        )
+    )
 
 
 def parse_manifest(raw: bytes, location: str) -> list[CommandEntry]:
@@ -95,7 +111,7 @@ def parse_manifest(raw: bytes, location: str) -> list[CommandEntry]:
     for line, content in enumerate(raw.splitlines(), 1):
         try:
             entries.append(parse_entry(content))
-        except ValidationError:
+        except ValueError:
             raise ProvenanceError(f"{location}:{line}: invalid command entry") from None
     return entries
 
@@ -148,7 +164,7 @@ def atomic_publish(path: Path, content: bytes) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        temporary.replace(path)
+        os.replace(temporary, path)
         directory = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory)
@@ -197,7 +213,7 @@ def sanitize(value: Any, secrets: tuple[str, ...], key: str = "") -> Any:
         if key in {"host", "llm_base_url", "endpoint"}:
             value = safe_endpoint(value)
         for secret in secrets:
-            if secret:
+            if secret and (len(secret) >= 4 or secret == value):
                 value = value.replace(secret, "[redacted]")
         return value
     if isinstance(value, dict):
@@ -213,8 +229,8 @@ class Invocation:
         self.path = root / MANIFEST_NAME
         self.arguments = arguments
         self.started_at = datetime.now(UTC).isoformat()
-        self.inputs: dict[str, Any] = {}
-        self.outputs: dict[str, Any] = {"root": root}
+        self.inputs: dict[str, Path | str] = {}
+        self.outputs: dict[str, Path | str] = {"root": root}
         self.settings: dict[str, Any] = {}
         self.model: dict[str, Any] | None = None
         self.secrets: tuple[str, ...] = ()
@@ -225,14 +241,20 @@ class Invocation:
         self._error: ProvenanceError | None = None
 
     def configuration(self, role: str, path: Path, data: bytes) -> None:
-        self.config_files.append(ConfigurationFile(role=role, path=str(path), sha256=digest(data)))
+        self.config_files.append(
+            ConfigurationFile(role=role, path=str(path.absolute()), sha256=digest(data))
+        )
 
     def observe_model(self, returned: str | None) -> None:
         with self._lock:
             if self.model is None:
                 return
-            model = returned or self.model["requested_model_id"]
             previous = self.model["served_model_id"]
+            if not returned and previous is not None:
+                return
+            model = returned or self.model["requested_model_id"]
+            if returned and self._id is None and self.model["identity_source"] == "request":
+                previous = None
             if previous is not None and not self._same_model(previous, model):
                 raise ProvenanceError("Provider returned incompatible model identities")
             if previous is None:
@@ -261,7 +283,10 @@ class Invocation:
     def _publish(self) -> str:
         with manifest_lock(self.path):
             original = read_existing(self.path)
-            ids = {entry.command_id for entry in parse_manifest(original, str(self.path))}
+            entries = parse_manifest(original, str(self.path))
+            ids = {entry.command_id for entry in entries}
+            if len(ids) != len(entries):
+                raise ProvenanceError("Duplicate command IDs in destination manifest")
             while (new_id := token_hex(6)) in ids:
                 pass
             entry = CommandEntry(
@@ -271,11 +296,21 @@ class Invocation:
                 started_at=self.started_at,
                 arguments=sanitize(self.arguments, self.secrets),
                 software_revision=software_revision(),
-                inputs=sanitize(self.inputs, self.secrets),
-                outputs=sanitize(self.outputs, self.secrets),
+                inputs=self._locations(self.inputs),
+                outputs=self._locations(self.outputs),
                 settings=sanitize(self.settings, self.secrets),
                 model=(
-                    ModelIdentity.model_validate(sanitize(self.model, self.secrets))
+                    ModelIdentity.model_validate(
+                        {
+                            **self.model,
+                            "requested_model_id": sanitize(
+                                self.model["requested_model_id"], self.secrets
+                            ),
+                            "served_model_id": sanitize(
+                                self.model["served_model_id"], self.secrets
+                            ),
+                        }
+                    )
                     if self.model is not None
                     else None
                 ),
@@ -286,3 +321,9 @@ class Invocation:
             )
             atomic_publish(self.path, append_entries(original, [entry]))
             return new_id
+
+    def _locations(self, paths: dict[str, Path | str]) -> dict[str, str]:
+        return {
+            key: sanitize(str(path.absolute() if isinstance(path, Path) else path), self.secrets)
+            for key, path in paths.items()
+        }

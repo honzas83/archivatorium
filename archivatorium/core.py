@@ -1,4 +1,5 @@
 import re
+from io import StringIO
 from pathlib import Path
 
 from archivatorium.data_model import PageMetadata, ProcessingConfig
@@ -10,6 +11,7 @@ from archivatorium.processor import (
     load_filter_list,
     wrap_lines,
 )
+from archivatorium.services import provenance
 from archivatorium.utils.docx_utils import create_docx_from_pages
 from archivatorium.utils.files import (
     ensure_directory_exists,
@@ -19,7 +21,12 @@ from archivatorium.utils.files import (
     scan_files,
 )
 from archivatorium.utils.logging import get_logger
-from archivatorium.utils.metadata import extract_page_number
+from archivatorium.utils.metadata import (
+    extract_page_number,
+    read_lineage,
+    split_frontmatter,
+    stringify_frontmatter,
+)
 
 
 def analyze_page_metadata(
@@ -145,12 +152,14 @@ def split_into_raw_pages(lines: list[str]) -> list[tuple[int, list[str]]]:
     return pages
 
 
-def run_processing(config: ProcessingConfig) -> None:
+def run_processing(
+    config: ProcessingConfig, invocation: provenance.Invocation | None = None
+) -> None:
     """Coordinate the OCR post-processing."""
     logger = get_logger()
 
     # Load filter list
-    filter_list = load_filter_list(config.filter_file_path)
+    filter_list = load_filter_list(config.filter_file_path, invocation)
     if filter_list:
         logger.info(f"Loaded {len(filter_list)} filter patterns from {config.filter_file_path}")
     else:
@@ -164,8 +173,9 @@ def run_processing(config: ProcessingConfig) -> None:
     for input_file in files:
         output_path = get_output_path(input_file, config.input_dir, config.output_dir)
 
-        with open(input_file, encoding="utf-8") as f:
-            lines = f.readlines()
+        content = input_file.read_bytes().decode("utf-8")
+        frontmatter, prefix, body = split_frontmatter(content)
+        lines = StringIO(body, newline=None).readlines()
 
         # Phase A: Standard MD processing (for .md output)
         filtered_lines, dropped = filter_lines(lines, filter_list)
@@ -180,9 +190,14 @@ def run_processing(config: ProcessingConfig) -> None:
             cleaned = format_blocks(blocks)
 
         if not config.dry_run:
-            ensure_directory_exists(output_path)
-            with open(output_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(cleaned) + "\n")
+            cleaned_body = "\n".join(cleaned) + "\n"
+            updated = prefix + cleaned_body
+            if invocation is not None and cleaned_body != body:
+                refs = read_lineage(content)
+                frontmatter["manifest_ref"] = [*refs, invocation.persist()]
+                updated = stringify_frontmatter(frontmatter) + cleaned_body
+            if updated != content or output_path.resolve() != input_file.resolve():
+                provenance.atomic_publish(output_path, updated.encode("utf-8"))
             logger.debug(f"Processed {input_file} -> {output_path}")
 
         if config.save_filtered and dropped:

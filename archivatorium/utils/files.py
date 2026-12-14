@@ -3,6 +3,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from archivatorium.services.provenance import Invocation, atomic_publish, is_manifest_artifact
+
 if TYPE_CHECKING:
     from archivatorium.processor import FrequencyStore
 
@@ -10,7 +12,9 @@ if TYPE_CHECKING:
 FREQUENCY_THRESHOLD = 5
 
 
-def initialize_vault_from_template(template_dir: Path, output_dir: Path) -> None:
+def initialize_vault_from_template(
+    template_dir: Path, output_dir: Path, invocation: Invocation | None = None
+) -> None:
     """
     Initializes an Obsidian vault in output_dir by copying all
     files from template_dir.
@@ -23,13 +27,19 @@ def initialize_vault_from_template(template_dir: Path, output_dir: Path) -> None
     for item in template_dir.rglob("*"):
         if item.is_file():
             # Skip common OS junk
-            if item.name == ".DS_Store":
+            if item.name == ".DS_Store" or is_manifest_artifact(item):
                 continue
 
             rel_path = item.relative_to(template_dir)
             dst = output_dir / rel_path
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, dst)
+            if invocation is None:
+                shutil.copy2(item, dst)
+            else:
+                data = item.read_bytes()
+                invocation.configuration("vault_template", item, data)
+                atomic_publish(dst, data)
+                shutil.copystat(item, dst)
 
 
 def scan_files(input_dir: Path, mask: str = "*.md") -> Iterator[Path]:
@@ -38,7 +48,11 @@ def scan_files(input_dir: Path, mask: str = "*.md") -> Iterator[Path]:
         raise FileNotFoundError(f"Input directory not found: {input_dir}")
 
     for path in input_dir.rglob(mask):
-        if not path.name.endswith(".filtered.md"):
+        if (
+            path.is_file()
+            and not path.name.endswith(".filtered.md")
+            and not is_manifest_artifact(path)
+        ):
             yield path
 
 

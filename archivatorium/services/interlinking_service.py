@@ -7,11 +7,15 @@ from typing import Any
 import yaml
 
 from archivatorium.models.metadata import CanonicalTags
+from archivatorium.services.provenance import Invocation, ProvenanceError, atomic_publish
 from archivatorium.utils.metadata import (
     is_generated_document_markdown,
     parse_frontmatter,
+    read_lineage,
     safe_identifier,
+    split_frontmatter,
     stringify_frontmatter,
+    with_lineage,
 )
 from archivatorium.utils.tag_parser import CanonicalTagParser
 
@@ -33,8 +37,14 @@ class VaultDocument:
 class InterlinkingService:
     """Service for interlinking documents in an Obsidian vault."""
 
-    def __init__(self, vault_dir: Path, unifications_path: Path | None = None):
+    def __init__(
+        self,
+        vault_dir: Path,
+        unifications_path: Path | None = None,
+        invocation: Invocation | None = None,
+    ):
         self.vault_dir = vault_dir
+        self.invocation = invocation
         self.code_map: dict[str, dict[str, str]] = {}  # normalized_code -> {lang: relative_path}
         self.bibtex_map: dict[str, dict[str, str]] = {}  # bibtex_key -> {lang: relative_path}
         self.bib_to_norm: dict[str, str] = {}  # bibtex_key -> normalized_code
@@ -160,13 +170,15 @@ class InterlinkingService:
             return []
 
         try:
-            with open(unif_path, encoding="utf-8") as f:
-                data = yaml.safe_load(f)
-                if isinstance(data, dict):
-                    unif = data.get("unifications", [])
-                    if isinstance(unif, list):
-                        return unif
-                return []
+            raw = unif_path.read_bytes()
+            data = yaml.safe_load(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                unif = data.get("unifications", [])
+                if isinstance(unif, list):
+                    if self.invocation is not None:
+                        self.invocation.configuration("interlink_unifications", unif_path, raw)
+                    return unif
+            return []
         except Exception as e:
             logger.warning(f"Could not load unification rules: {e}")
             return []
@@ -730,15 +742,11 @@ class InterlinkingService:
             content = md_file.read_text(encoding="utf-8")
 
             # 1. Separate frontmatter from body to protect it
-            fm_match = re.match(r"^(---\s*\n.*?\n---\s*\n)(.*)$", content, re.DOTALL)
-            if fm_match:
+            existing, prefix, body_part = split_frontmatter(content)
+            source_lang = doc.language if prefix else "English"
+            frontmatter_part = prefix
+            if prefix and existing != doc.frontmatter:
                 frontmatter_part = stringify_frontmatter(doc.frontmatter)
-                body_part = fm_match.group(2)
-                source_lang = doc.language
-            else:
-                frontmatter_part = ""
-                body_part = content
-                source_lang = "English"
 
             # 2. Split body part to protect metadata and citation callouts
             metadata_callout, abstract_callout, main_body, citation_callout = self.split_body_parts(
@@ -805,7 +813,12 @@ class InterlinkingService:
                     logger.info(f"{action}: {rel_path}")
 
                 if not dry_run:
-                    md_file.write_text(new_content, encoding="utf-8")
+                    if self.invocation is not None:
+                        refs = read_lineage(content)
+                        if not prefix:
+                            new_content = stringify_frontmatter(doc.frontmatter) + new_body
+                        new_content = with_lineage(new_content, refs, self.invocation.persist())
+                    atomic_publish(md_file, new_content.encode("utf-8"))
 
                     # Reparse the document to update in-memory record
                     from archivatorium.utils.metadata import parse_frontmatter
@@ -824,6 +837,8 @@ class InterlinkingService:
 
                     doc.canonical_tags = tag_parser.parse_text(reparsed_content, file_path=md_file)
                 return True
+        except ProvenanceError:
+            raise
         except Exception as e:
             logger.error(f"Error processing {md_file}: {e}")
         return False

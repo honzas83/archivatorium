@@ -181,6 +181,7 @@ class ModelResponse:
     finish_state: CompletionState
     usage: Mapping[str, int] | None = None
     provider_request_id: str | None = None
+    served_model_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +245,7 @@ class LLMClient:
     def __init__(self, transport: LLMTransport, default_model: str) -> None:
         self.transport = transport
         self.default_model = default_model
+        self.response_observer: Callable[[str | None], None] | None = None
 
     @property
     def provider(self) -> str:
@@ -316,6 +318,8 @@ class LLMClient:
                 delay = exc.retry_after if isinstance(exc, LLMError) else None
                 time.sleep(delay if delay is not None else float(attempt))
                 continue
+            if self.response_observer is not None:
+                self.response_observer(response.served_model_id)
             if budget is not None and response.usage is not None:
                 prompt_tokens = response.usage.get("prompt_tokens")
                 if prompt_tokens is not None:

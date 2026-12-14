@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -17,6 +17,7 @@ from archivatorium.services.llm_client import (
     LLMErrorCategory,
     StructuredLLMClient,
 )
+from archivatorium.services.provenance import ConfigurationFile, Invocation
 
 EINFRA_BASE_URL = "https://llm.ai.e-infra.cz/v1/"
 EINFRA_DEFAULT_MODEL = "qwen3.8-27b"
@@ -178,13 +179,28 @@ class _MetadataContextClient(Protocol):
 
 
 def build_metadata_budget(
-    client: StructuredLLMClient, model: str, tokenizer_file: Path | None
+    client: StructuredLLMClient,
+    model: str,
+    tokenizer_file: Path | None,
+    invocation: Invocation | None = None,
 ) -> BudgetPolicy | None:
     counter = load_tokenizer(tokenizer_file) if tokenizer_file is not None else None
+    if invocation is not None and tokenizer_file is not None and counter is not None:
+        invocation.config_files.append(
+            ConfigurationFile(
+                role="tokenizer", path=str(tokenizer_file.absolute()), sha256=counter.source_digest
+            )
+        )
     if not callable(getattr(type(client), "metadata_context", None)):
         return None  # Legacy structured client owns its transport and sizing.
-    discover = cast(_MetadataContextClient, client).metadata_context
-    return BudgetPolicy(lambda: discover(model), counter=counter)
+
+    def discover() -> ContextLimits:
+        limits = cast(_MetadataContextClient, client).metadata_context(model)
+        if invocation is not None:
+            invocation.settings["context_limits"] = asdict(limits)
+        return limits
+
+    return BudgetPolicy(discover, counter=counter)
 
 
 def validate_ocr_configuration(
