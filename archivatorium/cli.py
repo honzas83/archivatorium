@@ -1,7 +1,9 @@
 import logging
 import os
+import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,6 +59,23 @@ from archivatorium.utils.model_think import (
 logger = logging.getLogger("archivatorium.cli")
 
 
+@dataclass(frozen=True)
+class _Launcher:
+    tokens: tuple[str, ...]
+
+
+class _AuditGroup(click.Group):
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        launcher = ctx.obj
+        prefix = (
+            launcher.tokens
+            if isinstance(launcher, _Launcher)
+            else (ctx.info_name or "archivatorium",)
+        )
+        ctx.meta["command_tokens"] = (*prefix, *args)
+        return super().parse_args(ctx, args)
+
+
 def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[..., None]]:
     def decorate(callback: Callable[..., None]) -> Callable[..., None]:
         @wraps(callback)
@@ -79,7 +98,19 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
                 == click.core.ParameterSource.COMMANDLINE
             ):
                 supplied["manifest_dir"] = manifest_dir
-            invocation = Invocation(stage, root, supplied, manifest_dir=manifest_dir)
+            invocation = Invocation(
+                stage,
+                root,
+                supplied,
+                manifest_dir=manifest_dir,
+                command_tokens=context.meta.get("command_tokens", ()),
+                value_options={
+                    spelling: option.nargs
+                    for option in context.command.get_params(context)
+                    if isinstance(option, click.Option) and not option.is_flag and not option.count
+                    for spelling in option.opts
+                },
+            )
             invocation.inputs["root"] = input_dir
             invocation.settings.update(
                 {
@@ -196,7 +227,7 @@ def _log_ocr_cumulative_timing(started_at: float, attempted_pages: int) -> None:
         )
 
 
-@click.group()
+@click.group(cls=_AuditGroup)
 @click.option("-v", "--verbose", is_flag=True, help="Increase output verbosity.")
 def cli(verbose: bool) -> None:
     """A toolkit for cleaning, formatting, and validating OCR outputs processed by LLMs."""
@@ -945,7 +976,13 @@ def _release_manifest_result(root: Path, sources: tuple[Path, ...] = ()) -> None
 
 def main() -> None:
     """Main entry point for the CLI."""
-    cli()
+    launcher: tuple[str, ...] = (sys.argv[0],)
+    original_prefix = sys.orig_argv[: len(sys.orig_argv) - len(sys.argv) + 1]
+    if original_prefix[-2:] == ["-m", "archivatorium.cli"]:
+        launcher = (sys.executable, *original_prefix[1:])
+    elif sys.argv[0] == "archivatorium.py":
+        launcher = ("./archivatorium.py",)
+    cli(obj=_Launcher(launcher))
 
 
 if __name__ == "__main__":

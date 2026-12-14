@@ -178,3 +178,91 @@ def test_shared_manifest_imports_existing_input_history(tmp_path):
     assert (shared / "manifest.jsonl").read_bytes().startswith(original)
     assert upstream.read_bytes() == original
     assert not (output / "manifest.jsonl").exists()
+
+
+def test_manifest_command_preserves_shell_argument_order_and_quoting(tmp_path):
+    import shlex
+
+    source = tmp_path / "input with 'quotes' and spaces"
+    output = tmp_path / "output files"
+    source.mkdir()
+    args = ["-v", "clean", str(source), "--width=60", str(output)]
+    result = CliRunner().invoke(cli, args, prog_name="./archivatorium.py")
+    assert result.exit_code == 0, result.output
+    entry = json.loads((output / "manifest.jsonl").read_text())
+    assert shlex.split(entry["command"]) == ["./archivatorium.py", *args]
+
+
+def test_manifest_command_redacts_every_credential_spelling(tmp_path):
+    import shlex
+    from unittest.mock import patch
+
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    args = [
+        "ocr",
+        str(source),
+        str(output),
+        "--model",
+        "--",
+        "--user",
+        "private-user",
+        "--password=first-secret",
+        "--password",
+        "second-secret",
+        "--host=https://endpoint-user:endpoint-secret@example.org/path-secret?token=query-secret",
+    ]
+    with patch("archivatorium.ocr_engine.Client"):
+        result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    raw = (output / "manifest.jsonl").read_text()
+    entry = json.loads(raw)
+    assert shlex.split(entry["command"])[1:] == [
+        "ocr",
+        str(source),
+        str(output),
+        "--model",
+        "--",
+        "--user",
+        "[redacted]",
+        "--password=[redacted]",
+        "--password",
+        "[redacted]",
+        "--host=https://example.org",
+    ]
+    for secret in (
+        "private-user",
+        "first-secret",
+        "second-secret",
+        "endpoint-user",
+        "endpoint-secret",
+        "path-secret",
+        "query-secret",
+    ):
+        assert secret not in raw
+
+
+def test_manifest_command_excludes_token_file_and_token(tmp_path):
+    import shlex
+
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    keyfile = tmp_path / "private token file"
+    keyfile.write_text("test-einfra-secret\n")
+    keyfile.chmod(0o600)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "ocr",
+            "--llm-provider",
+            "e-infra",
+            str(source),
+            str(output),
+            f"--llm-api-key-file={keyfile}",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    raw = (output / "manifest.jsonl").read_text()
+    assert shlex.split(json.loads(raw)["command"])[-1] == "--llm-api-key-file=[redacted]"
+    assert str(keyfile) not in raw
+    assert "test-einfra-secret" not in raw

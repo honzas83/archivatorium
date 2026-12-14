@@ -13,6 +13,8 @@ Use either `python archivatorium.py COMMAND IN_DIR OUT_DIR` from the checkout or
 
 A non-dry processing invocation appends one entry, including when there are no eligible files or every eligible file is skipped. Help and usage errors before processing begins produce zero entries. A successful entry is available before its ID can appear in Markdown, and a publication failure stops attributed writes and causes a CLI error. Independent invocations with identical arguments get different IDs. One invocation with many workers shares one ID.
 
+Each CLI entry records the UTC start time in `started_at` and the shell-quoted invocation in `command`. The latter preserves the order of the argument values received by Archivatorium and redacts sensitive values. Entries written by earlier versions remain readable.
+
 All four commands accept `--manifest-dir DIRECTORY` or the `ARCHIVATORIUM_MANIFEST_DIR` environment variable to append directly to `DIRECTORY/manifest.jsonl`. An explicit option takes precedence. Document output locations follow the normal stage arguments. Parallel jobs that use the same release directory coordinate through its manifest lock and can ship that manifest directly.
 
 Before writing stage outputs, the command carries forward any `IN_DIR/manifest.jsonl` entries to the selected manifest destination. It copies the input manifest when starting a new history and otherwise appends missing entries in input order. Existing entries stay intact. Identical entries are deduplicated and conflicting IDs stop the stage with an error. When both paths refer to the shared manifest, the stage appends its new invocation to that same log.

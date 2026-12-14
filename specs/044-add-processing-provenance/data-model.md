@@ -11,6 +11,7 @@ One immutable object per line in UTF-8 `manifest.jsonl`. IDs identify invocation
 | `stage` | Enum | `ocr`, `clean`, `metadata`, or `interlink`. |
 | `started_at` | String | UTC timestamp with explicit UTC offset or `Z`. |
 | `arguments` | Object | Explicitly supplied public argument values under canonical parameter names. Sensitive values use a redaction marker. |
+| `command` | String, optional in older entries | Shell-quoted launcher and arguments in their original order, with sensitive values redacted. |
 | `software_revision` | Object | `kind` and `value`, using a Git commit or deterministic SHA-256 application-source fingerprint. |
 | `inputs`, `outputs` | Named location objects | Stage input and output roots plus applicable auxiliary locations. Identifiers may describe a path or a snapshot. |
 | `settings` | Object | Stage-specific effective values and applicable resolved defaults. |

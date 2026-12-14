@@ -5,8 +5,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -65,6 +66,7 @@ class CommandEntry(BaseModel):
     stage: Stage
     started_at: str
     arguments: dict[str, Any]
+    command: str | None = None
     software_revision: Revision
     inputs: dict[str, str]
     outputs: dict[str, str]
@@ -118,7 +120,7 @@ def parse_manifest(raw: bytes, location: str) -> list[CommandEntry]:
 
 def entry_content(entry: CommandEntry) -> str:
     """Compare entries independently of JSON formatting and object key order."""
-    return json.dumps(entry.model_dump(mode="json"), sort_keys=True)
+    return json.dumps(entry.model_dump(mode="json", exclude_unset=True), sort_keys=True)
 
 
 def _unique_entries(raw: bytes, path: Path) -> dict[str, CommandEntry]:
@@ -206,7 +208,9 @@ def append_entries(original: bytes, entries: list[CommandEntry]) -> bytes:
     return (
         original
         + separator
-        + b"".join(entry.model_dump_json().encode("utf-8") + b"\n" for entry in entries)
+        + b"".join(
+            entry.model_dump_json(exclude_unset=True).encode("utf-8") + b"\n" for entry in entries
+        )
     )
 
 
@@ -269,6 +273,34 @@ def sanitize(value: Any, secrets: tuple[str, ...], key: str = "") -> Any:
     return value
 
 
+def shell_command(
+    tokens: tuple[str, ...], secrets: tuple[str, ...], value_options: Mapping[str, int]
+) -> str:
+    """Redact argument values before quoting the executed argument vector."""
+    sensitive_options = {"--user", "--password", "--llm-api-key-file", "--host", "--llm-base-url"}
+    safe_tokens = []
+    arguments = iter(tokens)
+    for token in arguments:
+        if token == "--":
+            safe_tokens.append(token)
+            safe_tokens.extend(sanitize(argument, secrets) for argument in arguments)
+            break
+        option, equals, value = token.partition("=")
+        key = option[2:].replace("-", "_") if option in sensitive_options else ""
+        argument_count = value_options.get(option, int(bool(key)))
+        if equals:
+            safe_tokens.append(
+                f"{option}={sanitize(value, secrets, key)}"
+                if argument_count
+                else sanitize(token, secrets)
+            )
+        else:
+            safe_tokens.append(option if argument_count else sanitize(token, secrets))
+        for _ in range(argument_count - int(bool(equals))):
+            safe_tokens.append(sanitize(next(arguments, ""), secrets, key))
+    return shlex.join(safe_tokens)
+
+
 class Invocation:
     def __init__(
         self,
@@ -277,10 +309,14 @@ class Invocation:
         arguments: dict[str, Any],
         *,
         manifest_dir: Path | None = None,
+        command_tokens: tuple[str, ...] = (),
+        value_options: Mapping[str, int] | None = None,
     ) -> None:
         self.stage = stage
         self.path = (manifest_dir if manifest_dir is not None else root) / MANIFEST_NAME
         self.arguments = arguments
+        self.command_tokens = command_tokens
+        self.value_options = {} if value_options is None else value_options
         self.started_at = datetime.now(UTC).isoformat()
         self.inputs: dict[str, Path | str] = {}
         self.outputs: dict[str, Path | str] = {"root": root}
@@ -373,6 +409,8 @@ class Invocation:
                     for item in self.config_files
                 ],
             )
+            if self.command_tokens:
+                entry.command = shell_command(self.command_tokens, self.secrets, self.value_options)
             atomic_publish(self.path, append_entries(original, [entry]))
             return new_id
 
