@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from typing import Any, TypeVar
 
 from ollama import Client
 from pydantic import BaseModel
 
+from archivatorium.services.llm_budget import (
+    ContextLimits,
+    SizingError,
+    context_rejected,
+    positive_int,
+)
 from archivatorium.services.llm_client import (
     DEFAULT_MAX_ATTEMPTS,
     CompletionState,
     LLMClient,
+    LLMError,
+    LLMErrorCategory,
     ModelRequest,
     ModelResponse,
 )
@@ -18,6 +28,19 @@ from archivatorium.services.llm_client import (
 T = TypeVar("T", bound=BaseModel)
 
 OLLAMA_TIMEOUT = 300.0
+OLLAMA_STRUCTURED_OUTPUT_TOKENS = 2048
+
+
+def _field(response: Any, key: str, default: Any = None) -> Any:
+    return (
+        response.get(key, default)
+        if isinstance(response, Mapping)
+        else getattr(response, key, default)
+    )
+
+
+def _model_name(name: str) -> str:
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
 
 
 class OllamaTransport:
@@ -27,6 +50,46 @@ class OllamaTransport:
 
     def __init__(self, client: Any) -> None:
         self.client = client
+
+    def _running_context(self, model: str) -> int | None:
+        models = _field(self.client.ps(), "models") or ()
+        for entry in models:
+            name = _field(entry, "model") or _field(entry, "name")
+            if isinstance(name, str) and _model_name(name) == _model_name(model):
+                return positive_int(_field(entry, "context_length"))
+        return None
+
+    def metadata_context(self, model: str) -> ContextLimits:
+        try:
+            details = self.client.show(model)
+            parameters = _field(details, "parameters") or ""
+            configured = re.findall(r"^num_ctx[ \t]+([1-9][0-9]*)[ \t]*$", parameters, re.MULTILINE)
+            running = self._running_context(model)
+            if running is None:
+                self.client.generate(model=model, stream=False)
+                running = self._running_context(model)
+        except Exception:  # noqa: BLE001 - prevent provider bodies from leaking through discovery
+            raise SizingError("Could not verify the Ollama model context") from None
+
+        metadata = _field(details, "model_info") or _field(details, "modelinfo") or {}
+        if running is None and not configured:
+            raise SizingError("Ollama model context is unknown; configure its context length")
+        architecture = metadata.get("general.architecture")
+        ceiling = positive_int(metadata.get(f"{architecture}.context_length"))
+        total = min(
+            value
+            for value in (running, ceiling, *(int(item) for item in configured))
+            if value is not None
+        )
+        template_bytes = len((_field(details, "template") or "").encode("utf-8"))
+        system = _field(details, "system") or _field(details, "modelfile") or ""
+        framing = 128 + template_bytes + len(system.encode("utf-8")) + 2 * system.count(" ")
+        return ContextLimits(
+            total,
+            OLLAMA_STRUCTURED_OUTPUT_TOKENS,
+            "gemma4" if architecture == "gemma4" else None,
+            framing,
+        )
 
     def generate(self, request: ModelRequest) -> ModelResponse:
         messages: list[dict[str, Any]] = []
@@ -63,7 +126,21 @@ class OllamaTransport:
         elif request.reasoning.mode == "effort":
             kwargs["think"] = request.reasoning.level
 
-        response = self.client.chat(**kwargs)
+        budgeted = (
+            request.structured_result is not None and request.options.context_tokens is not None
+        )
+        try:
+            response = self.client.chat(**kwargs)
+        except Exception as exc:
+            if budgeted and context_rejected(exc):
+                raise SizingError("Ollama rejected the request's model context") from None
+            raise
+        if budgeted and _field(response, "done_reason") == "length":
+            raise LLMError(
+                LLMErrorCategory.TRUNCATED,
+                "Ollama exhausted the structured completion allowance",
+                retryable=False,
+            )
         if request.structured_result is not None:
             content = response["message"]["content"]
         else:
@@ -86,6 +163,9 @@ class OllamaClient:
     @property
     def provider(self) -> str:
         return "ollama"
+
+    def metadata_context(self, model: str) -> ContextLimits:
+        return OllamaTransport(self.client).metadata_context(model)
 
     def extract_structured(
         self,

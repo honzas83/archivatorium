@@ -82,3 +82,43 @@ def test_non_validation_exception_uses_five_attempts() -> None:
         client.extract_structured("prompt", _Payload)
 
     assert client.client.chat.call_count == 5
+
+
+def test_budgeted_ollama_capacity_uses_configured_and_running_limits():
+    from unittest.mock import MagicMock
+
+    from archivatorium.services.ollama_client import OllamaTransport
+
+    native = MagicMock()
+    native.show.return_value = {
+        "model_info": {"general.architecture": "gemma4", "gemma4.context_length": 131072},
+        "parameters": "temperature 0.1\nnum_ctx 45056",
+        "template": "model template",
+    }
+    native.ps.return_value = {"models": [{"model": "gemma4:31b", "context_length": 49152}]}
+    limits = OllamaTransport(native).metadata_context("gemma4:31b")
+    assert limits.total == 45056
+    assert limits.completion == 2048
+    assert limits.tokenizer_family == "gemma4"
+    native.generate.assert_not_called()
+    native.show.return_value["parameters"] = ""
+    native.ps.side_effect = [{"models": []}, native.ps.return_value]
+    assert OllamaTransport(native).metadata_context("gemma4:31b").total == 49152
+    native.generate.assert_called_once_with(model="gemma4:31b", stream=False)
+
+
+def test_ollama_architecture_ceiling_alone_is_not_runtime_evidence():
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from archivatorium.services.llm_budget import SizingError
+    from archivatorium.services.ollama_client import OllamaTransport
+
+    native = MagicMock()
+    native.show.return_value = {
+        "model_info": {"general.architecture": "gemma4", "gemma4.context_length": 131072}
+    }
+    native.ps.return_value = {"models": []}
+    with pytest.raises(SizingError, match="Ollama.*context"):
+        OllamaTransport(native).metadata_context("gemma4:31b")

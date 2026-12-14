@@ -386,3 +386,25 @@ def test_model_operations_have_one_five_attempt_budget(
         assert all(call.args == (7.0,) for call in sleep.call_args_list)
     calls = sdk.chat.completions.create.call_args_list
     assert all(call == calls[0] for call in calls)
+
+
+def test_metadata_capacity_scopes_catalog_fallback_to_official_endpoint():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from archivatorium.services.llm_budget import SizingError
+
+    sdk = MagicMock()
+    sdk.models.list.return_value = SimpleNamespace(data=[SimpleNamespace(id="qwen3.8-27b")])
+    official = EinfraTransport("secret", client=sdk)
+    assert official.metadata_context("qwen3.8-27b").total == 262144
+
+    custom = EinfraTransport("secret", base_url="https://example.test/v1/", client=sdk)
+    with pytest.raises(SizingError, match="context"):
+        custom.metadata_context("qwen3.8-27b")
+
+    model = sdk.models.list.return_value.data[0]
+    model.capabilities = {"context_length": 32000, "maximum_output_tokens": 4096}
+    limits = custom.metadata_context("qwen3.8-27b")
+    assert (limits.total, limits.completion, limits.tokenizer_family) == (32000, 4096, None)
+    assert official.metadata_context("qwen3.8-27b").total == 32000
