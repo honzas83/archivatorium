@@ -11,6 +11,12 @@ from typing import Any
 
 from openai import OpenAI
 
+from archivatorium.services.llm_budget import (
+    ContextLimits,
+    SizingError,
+    context_rejected,
+    positive_int,
+)
 from archivatorium.services.llm_client import (
     CompletionState,
     LLMError,
@@ -20,6 +26,7 @@ from archivatorium.services.llm_client import (
     ProviderCapability,
 )
 
+EINFRA_OFFICIAL_BASE_URL = "https://llm.ai.e-infra.cz/v1/"
 EINFRA_STRUCTURED_OUTPUT_TOKENS = 32_768
 EINFRA_OCR_OUTPUT_TOKENS = 16384
 EINFRA_REQUEST_TIMEOUT = 300.0
@@ -34,9 +41,10 @@ class EinfraTransport:
         self,
         api_key: str,
         *,
-        base_url: str = "https://llm.ai.e-infra.cz/v1/",
+        base_url: str = EINFRA_OFFICIAL_BASE_URL,
         client: Any | None = None,
     ) -> None:
+        self._official_endpoint = base_url.rstrip("/") == EINFRA_OFFICIAL_BASE_URL.rstrip("/")
         self._client = client or OpenAI(
             api_key=api_key,
             base_url=base_url,
@@ -45,6 +53,36 @@ class EinfraTransport:
         )
         self._capabilities: dict[str, ProviderCapability] = {}
         self._capability_lock = Lock()
+
+    def metadata_context(self, model: str) -> ContextLimits:
+        try:
+            models = self._client.models.list()
+        except Exception:  # noqa: BLE001 - discovery diagnostics never include provider bodies
+            raise SizingError("Could not verify the e-INFRA model context") from None
+        selected = next((item for item in models.data if getattr(item, "id", None) == model), None)
+        if selected is None:
+            raise SizingError("The selected e-INFRA model is unavailable for context discovery")
+
+        capabilities = getattr(selected, "capabilities", None)
+        fields = capabilities if isinstance(capabilities, Mapping) else {}
+        official_model = self._official_endpoint and model == "qwen3.8-27b"
+        totals = [
+            size
+            for key in ("context_length", "max_model_len", "context_window")
+            if (size := positive_int(fields.get(key) or getattr(selected, key, None))) is not None
+        ]
+        if official_model:
+            totals.append(262_144)
+        if not totals:
+            raise SizingError("e-INFRA advertises no usable context limit for the selected model")
+
+        maximum = positive_int(
+            fields.get("maximum_output_tokens") or getattr(selected, "maximum_output_tokens", None)
+        )
+        completion = min(
+            maximum or EINFRA_STRUCTURED_OUTPUT_TOKENS, EINFRA_STRUCTURED_OUTPUT_TOKENS
+        )
+        return ContextLimits(min(totals), completion, "qwen3.8" if official_model else None, 512)
 
     def generate(self, request: ModelRequest) -> ModelResponse:
         if any(message.images for message in request.messages):
@@ -108,6 +146,12 @@ class EinfraTransport:
         except LLMError:
             raise
         except Exception as exc:
+            if (
+                request.structured_result is not None
+                and request.options.context_tokens is not None
+                and context_rejected(exc)
+            ):
+                raise SizingError("e-INFRA rejected the request's model context") from None
             raise self._normalize_sdk_error(exc, request.model) from exc
 
     def _validate_image_request(self, request: ModelRequest) -> None:

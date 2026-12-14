@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -14,6 +14,13 @@ from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from pydantic import BaseModel, ValidationError
 
+from archivatorium.services.llm_budget import (
+    BudgetPolicy,
+    ContextLimits,
+    PassBudget,
+    SizingError,
+    TokenCounter,
+)
 from archivatorium.utils.model_think import ModelThink
 
 T = TypeVar("T", bound=BaseModel)
@@ -26,6 +33,11 @@ STRUCTURED_SYSTEM_INSTRUCTION = (
     "You are a specialized metadata extraction assistant. "
     "Extract requested fields accurately and respond "
     "strictly in JSON format matching the schema."
+)
+
+
+RETRY_CORRECTION = (
+    "\n\nIMPORTANT: Previous response failed validation. Match the requested JSON schema."
 )
 
 
@@ -202,6 +214,30 @@ class StructuredLLMClient(Protocol):
         """Return a response validated against ``schema``."""
 
 
+def _structured_parts(prompt: str, json_schema: Mapping[str, Any]) -> tuple[str, str, str]:
+    schema_text = json.dumps(json_schema, indent=2)
+    return (
+        STRUCTURED_SYSTEM_INSTRUCTION,
+        f"{prompt}\n\nStrictly follow this JSON schema:\n{schema_text}",
+        json.dumps(json_schema),
+    )
+
+
+def structured_budget(
+    policy: BudgetPolicy,
+    kind: str,
+    prompt: str | Callable[[str], str],
+    schema: type[BaseModel],
+) -> PassBudget:
+    json_schema = schema.model_json_schema()
+
+    def cost(count: TokenCounter, source: str) -> int:
+        rendered = prompt(source) if callable(prompt) else prompt
+        return sum(map(count, _structured_parts(rendered + RETRY_CORRECTION, json_schema)))
+
+    return policy.for_pass(kind, lambda count: cost(count, ""), request_cost=cost)
+
+
 class LLMClient:
     """Application-facing facade shared by structured and text workflows."""
 
@@ -212,6 +248,12 @@ class LLMClient:
     @property
     def provider(self) -> str:
         return self.transport.provider
+
+    def metadata_context(self, model: str) -> ContextLimits:
+        discover = getattr(self.transport, "metadata_context", None)
+        if not callable(discover):
+            raise SizingError("Provider does not expose a verified model context")
+        return cast(ContextLimits, discover(model))
 
     def generate_text(self, request: ModelRequest) -> ModelResponse:
         return self.transport.generate(request)
@@ -227,6 +269,7 @@ class LLMClient:
         """Share one attempt budget across request failures and schema validation."""
 
         think = cast(ModelThink | None, kwargs.pop("think", None))
+        budget = cast(PassBudget | None, kwargs.pop("budget", None))
         if kwargs:
             names = ", ".join(sorted(kwargs))
             raise TypeError(f"Unsupported structured request options: {names}")
@@ -236,19 +279,17 @@ class LLMClient:
         last_error: ValidationError | None = None
         json_schema = schema.model_json_schema()
         while attempt <= retries:
+            system, user, wire_schema = _structured_parts(current_prompt, json_schema)
+            if budget is not None:
+                budget.validate_request(system, user, wire_schema)
             request = ModelRequest(
                 model=model or self.default_model,
-                messages=(
-                    ModelMessage(role="system", text=STRUCTURED_SYSTEM_INSTRUCTION),
-                    ModelMessage(
-                        role="user",
-                        text=(
-                            f"{current_prompt}\n\nStrictly follow this JSON schema:\n"
-                            f"{json.dumps(json_schema, indent=2)}"
-                        ),
-                    ),
+                messages=(ModelMessage("system", system), ModelMessage("user", user)),
+                options=GenerationOptions(
+                    temperature=0,
+                    output_tokens=budget.limits.completion if budget else None,
+                    context_tokens=budget.limits.total if budget else None,
                 ),
-                options=GenerationOptions(temperature=0),
                 reasoning=ReasoningDirective.from_model_think(think),
                 structured_result=StructuredResultContract(
                     schema_name=schema.__name__, json_schema=json_schema
@@ -256,14 +297,34 @@ class LLMClient:
             )
             try:
                 response = self.transport.generate(request)
+            except SizingError:
+                raise
             except Exception as exc:
                 attempt += 1
-                logger.warning("Model request failed on attempt %d: %s", attempt, exc)
+                if budget is None:
+                    logger.warning("Model request failed on attempt %d: %s", attempt, exc)
+                else:
+                    logger.warning("Budgeted model request failed on attempt %d", attempt)
                 if attempt > retries:
+                    if budget is not None and not isinstance(exc, LLMError):
+                        raise LLMError(
+                            LLMErrorCategory.INVALID_REQUEST,
+                            "Budgeted structured request failed",
+                            retryable=False,
+                        ) from None
                     raise
                 delay = exc.retry_after if isinstance(exc, LLMError) else None
                 time.sleep(delay if delay is not None else float(attempt))
                 continue
+            if budget is not None and response.usage is not None:
+                prompt_tokens = response.usage.get("prompt_tokens")
+                if prompt_tokens is not None:
+                    logger.debug(
+                        "%s provider counted %d prompt tokens for a %d-token context",
+                        budget.kind,
+                        prompt_tokens,
+                        budget.limits.total,
+                    )
             content = response.visible_text.strip()
             if content.startswith("```"):
                 content = re.sub(r"^```(?:json)?\s*", "", content)
@@ -272,6 +333,10 @@ class LLMClient:
                 return schema.model_validate_json(content)
             except ValidationError as exc:
                 attempt += 1
+                if budget is not None:
+                    logger.warning("Schema validation failed on attempt %d", attempt)
+                    current_prompt = prompt + RETRY_CORRECTION
+                    continue
                 last_error = exc
                 logger.warning("Schema validation failed on attempt %d: %s", attempt, exc)
                 if attempt <= retries:
@@ -281,6 +346,12 @@ class LLMClient:
                     )
 
         logger.error("Failed extraction after %d attempts.", retries + 1)
+        if budget is not None:
+            raise LLMError(
+                LLMErrorCategory.VALIDATION,
+                "Structured response failed schema validation",
+                retryable=False,
+            )
         if last_error is not None:
             raise last_error
         raise RuntimeError("Extraction failed")

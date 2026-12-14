@@ -161,6 +161,18 @@ Extracts structured data and flat production topics using the selected LLM provi
 archivatorium metadata INPUT_DIR OUTPUT_DIR --hierarchy-file topics/NATO_themes.yaml --tags-file topics/USEFUL_TAGS.yaml [OPTIONS]
 ```
 
+Metadata extraction and tagging use up to 32,000 tokens of cleaned document text per request.
+The effective allowance can be lower because the model also needs room for instructions, the
+schema, taxonomy and tag guidance, and the response. Larger documents use an opening excerpt for
+metadata and overlapping windows for tagging. If the opening excerpt yields no date, metadata also
+checks an ending excerpt.
+
+For exact counting, install the `model-tokenizer` extra and pass
+`--llm-tokenizer-file /path/to/tokenizer.json` with the tokenizer for the deployed model.
+Without that option, supported models use a conservative tokenizer bound. If capacity or a safe
+token count cannot be verified, the command reports why the affected document could not be sized.
+Use `archivatorium -v metadata ...` to see coverage and token diagnostics.
+
 #### Options
 - `--llm-provider [ollama|e-infra]`: Select one provider for the complete command (default: `ollama`).
 - `--llm-base-url TEXT`: Provider endpoint; `--host` remains an alias.

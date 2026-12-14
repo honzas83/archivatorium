@@ -269,3 +269,173 @@ def test_einfra_multipage_ocr_preserves_layout_context_and_resume(tmp_path: Path
     assert "PAGE ONE" in fake.requests[1].messages[-1].text
     saved = (tmp_path / "ocr-output" / "document.md").read_text(encoding="utf-8")
     assert saved == "---\n\n# Page 1\n\nPAGE ONE\n\n---\n\n# Page 2\n\nPAGE TWO"
+
+
+@pytest.mark.parametrize("total", [5_000, 16_000, 65_536, None])
+def test_einfra_metadata_and_tagging_use_deployed_context(
+    total, tmp_path, hierarchy_file, useful_tags_file, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from archivatorium.models.metadata import MetadataSchema, WindowTaggingResult
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    output_dir = tmp_path / "output"
+    source = "x" * 17_000
+    (input_dir / "record.md").write_text(source)
+    model = SimpleNamespace(
+        id="custom-model",
+        capabilities={"context_length": total, "maximum_output_tokens": 2048},
+    )
+    sdk = MagicMock()
+    sdk.models.list.return_value = SimpleNamespace(data=[model])
+
+    def reply(**request):
+        schema_name = request["response_format"]["json_schema"]["name"]
+        data = (
+            MetadataSchema(title="Controlled", date="2026-01-02")
+            if schema_name == "MetadataSchema"
+            else WindowTaggingResult(
+                conceptual_tags=["arms control", "naval exercises", "missiles"]
+            )
+        )
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=data.model_dump_json()), finish_reason="stop"
+                )
+            ],
+            usage=None,
+        )
+
+    sdk.chat.completions.create.side_effect = reply
+    monkeypatch.setattr("archivatorium.services.einfra_client.OpenAI", lambda **kwargs: sdk)
+    monkeypatch.setattr("archivatorium.services.llm_budget.conservative_counter", lambda _: len)
+    monkeypatch.setenv("E_INFRA_API_TOKEN", "not-a-real-credential")
+    result = CliRunner().invoke(
+        cli,
+        [
+            "-v",
+            "metadata",
+            str(input_dir),
+            str(output_dir),
+            "--llm-provider",
+            "e-infra",
+            "--model",
+            "custom-model",
+            "--hierarchy-file",
+            str(hierarchy_file),
+            "--tags-file",
+            str(useful_tags_file),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    sdk.models.list.assert_called_once()
+    calls = sdk.chat.completions.create.call_args_list
+    if total in (None, 5_000):
+        assert not calls
+        assert not (output_dir / "record.md").exists()
+        reason = "no usable context limit" if total is None else "no room for source text"
+        assert reason in result.output
+        assert "not-a-real-credential" not in result.output
+        return
+
+    assert (output_dir / "record.md").exists(), result.output
+    assert (len(calls) == 2) if total == 65_536 else (len(calls) > 2)
+    for call in calls:
+        kwargs = call.kwargs
+        schema = kwargs["response_format"]["json_schema"]["schema"]
+        sent = sum(len(message["content"]) for message in kwargs["messages"]) + len(
+            json.dumps(schema)
+        )
+        assert kwargs["max_completion_tokens"] == 2048
+        assert sent + kwargs["max_completion_tokens"] + 512 <= total
+        assert (source in kwargs["messages"][1]["content"]) == (total == 65_536)
+    if total != 65_536:
+        assert "source allowance reduced" in result.output
+
+
+def test_metadata_tokenizer_option_help_and_configuration_errors(
+    tmp_path, hierarchy_file, useful_tags_file, monkeypatch
+):
+    from archivatorium.services.llm_budget import SizingError
+
+    assert "--llm-tokenizer-file" in CliRunner().invoke(cli, ["metadata", "--help"]).output
+    tokenizer_file = tmp_path / "tokenizer.json"
+    tokenizer_file.write_text("invalid tokenizer")
+    args = [
+        "metadata",
+        str(tmp_path),
+        str(tmp_path / "output"),
+        "--hierarchy-file",
+        str(hierarchy_file),
+        "--tags-file",
+        str(useful_tags_file),
+        "--llm-tokenizer-file",
+        str(tokenizer_file),
+    ]
+
+    def unavailable(_name):
+        raise ImportError("tokenizers unavailable")
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "archivatorium.services.llm_budget.importlib", SimpleNamespace(import_module=unavailable)
+    )
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 2
+    assert "model-tokenizer extra" in result.output
+
+    def invalid(_file):
+        raise SizingError("Could not load a valid tokenizer from --llm-tokenizer-file")
+
+    monkeypatch.setattr("archivatorium.services.llm_factory.load_tokenizer", invalid)
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 2
+    assert "Could not load a valid tokenizer" in result.output
+
+
+def test_metadata_cli_loads_a_supplied_tokenizer(
+    tmp_path, hierarchy_file, useful_tags_file, monkeypatch, metadata_response_factory
+):
+    from unittest.mock import MagicMock
+
+    from archivatorium.services.llm_budget import ContextLimits
+
+    tokenizers = pytest.importorskip("tokenizers")
+    tokenizer = tokenizers.Tokenizer(tokenizers.models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tokenizer_file = tmp_path / "tokenizer.json"
+    tokenizer.save(str(tokenizer_file))
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "doc.md").write_text("Synthetic source evidence.")
+    output = tmp_path / "out"
+    monkeypatch.setattr(
+        "archivatorium.services.ollama_client.OllamaClient.metadata_context",
+        MagicMock(return_value=ContextLimits(65_536, 2048)),
+    )
+    monkeypatch.setattr("ollama.Client.chat", MagicMock(return_value=metadata_response_factory()))
+    monkeypatch.setattr(
+        "archivatorium.services.tagging_service.TaggingService.extract_tags", MagicMock()
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "metadata",
+            str(source),
+            str(output),
+            "--hierarchy-file",
+            str(hierarchy_file),
+            "--tags-file",
+            str(useful_tags_file),
+            "--llm-tokenizer-file",
+            str(tokenizer_file),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (output / "doc.md").exists()

@@ -23,6 +23,9 @@ dependencies = [
 [project.scripts]
 archivatorium = "archivatorium.cli:main"
 
+[project.optional-dependencies]
+model-tokenizer = ["tokenizers>=0.21"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["archivatorium*"]

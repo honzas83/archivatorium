@@ -9,7 +9,8 @@ from archivatorium.models.metadata import (
     MetadataSchema,
     WindowTaggingResult,
 )
-from archivatorium.processor_metadata import CHUNK_SIZE, MetadataProcessor
+from archivatorium.processor_metadata import MetadataProcessor
+from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits
 from archivatorium.services.ollama_client import OllamaClient
 from archivatorium.services.tagging_service import TaggingService
 from archivatorium.utils.model_think import ModelThink
@@ -34,9 +35,10 @@ def test_primary_metadata_extraction_receives_reasoning(tmp_path: Path) -> None:
 def test_conditional_date_extraction_receives_same_reasoning(tmp_path: Path) -> None:
     client = MagicMock()
     client.extract_structured.side_effect = [MetadataSchema(), LastDateSchema(date="1978-01-02")]
-    processor = MetadataProcessor(client, tmp_path, model_think=False)
+    policy = BudgetPolicy(lambda: ContextLimits(50_000, 2048), counter=len)
+    processor = MetadataProcessor(client, tmp_path, model_think=False, budget_policy=policy)
 
-    result = processor._extract_document_metadata(Path("document.md"), "x" * (CHUNK_SIZE + 3000))
+    result = processor._extract_document_metadata(Path("document.md"), "x" * 32_001)
 
     assert result.raw_dict["date"] == "1978-01-02"
     assert [call.kwargs["think"] for call in client.extract_structured.call_args_list] == [

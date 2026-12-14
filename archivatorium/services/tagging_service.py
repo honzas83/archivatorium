@@ -1,6 +1,7 @@
 import logging
 import re
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,13 @@ from archivatorium.services.flattening_service import (
     FlatteningService,
     TaxonomyValidationError,
 )
-from archivatorium.services.llm_client import StructuredLLMClient
+from archivatorium.services.llm_budget import (
+    DOCUMENT_TOKEN_LIMIT,
+    BudgetPolicy,
+    PassBudget,
+    SizingError,
+)
+from archivatorium.services.llm_client import StructuredLLMClient, structured_budget
 from archivatorium.services.windowing_service import SlidingWindowService
 from archivatorium.utils.model_think import MODEL_THINK_DEFAULT, ModelThink
 from archivatorium.utils.nlp import (
@@ -75,9 +82,10 @@ class TaggingService:
         windowing_service: SlidingWindowService,
         themes_path: Path,
         useful_tags_path: Path | None = None,
-        context_limit: int = 32000,
+        context_limit: int = DOCUMENT_TOKEN_LIMIT,
         model_name: str = "gemma4:31b",
         model_think: ModelThink = MODEL_THINK_DEFAULT,
+        budget_policy: BudgetPolicy | None = None,
     ):
         self.client = ollama_client
         self.windowing_service = windowing_service
@@ -86,6 +94,7 @@ class TaggingService:
         self.context_limit = context_limit
         self.model_name = model_name
         self.model_think = model_think
+        self.budget_policy = budget_policy
         self.flattening_service = FlatteningService()
 
         # Load and Normalize Themes
@@ -159,18 +168,22 @@ class TaggingService:
         """
         Performs the second-pass tagging using a dynamic strategy.
         """
-        tokens = estimate_tokens(text)
         is_substantive = self._is_substantive(text)
         known_conceptual = self._known_conceptual_terms(reuse_hints)
+        budget = self._build_tagging_budget(is_substantive, reuse_hints, source_filename)
+        single_pass = budget.allows(text) if budget else estimate_tokens(text) <= self.context_limit
+        extract_chunk = partial(
+            self._extract_chunk,
+            require_conceptual_tags=is_substantive,
+            reuse_hints=reuse_hints,
+            source_filename=source_filename,
+        )
+        if budget is not None:
+            extract_chunk = partial(extract_chunk, budget=budget)
 
-        if tokens <= self.context_limit:
-            logger.debug(f"Using single pass for tagging ({tokens} tokens)")
-            window_result = self._extract_chunk(
-                text,
-                require_conceptual_tags=is_substantive,
-                reuse_hints=reuse_hints,
-                source_filename=source_filename,
-            )
+        if single_pass:
+            logger.debug("Tagging uses full document")
+            window_result = extract_chunk(text)
             self._validate_conceptual_tags(
                 window_result.conceptual_tags, is_substantive=is_substantive
             )
@@ -197,8 +210,12 @@ class TaggingService:
                 topic_tags=topics_list,
             )
 
-        logger.debug(f"Using sliding window for tagging ({tokens} tokens)")
-        chunks = self.windowing_service.get_windows(text)
+        logger.debug("Tagging uses overlapping windows")
+        chunks = (
+            self.windowing_service.get_budgeted_windows(text, budget)
+            if budget is not None
+            else self.windowing_service.get_windows(text)
+        )
 
         # Aggregate and Normalize
         conceptual_aggregates: dict[str, _ConceptualAggregate] = {}
@@ -207,12 +224,7 @@ class TaggingService:
         topics_dict = {}
 
         for chunk in chunks:
-            window_result = self._extract_chunk(
-                chunk,
-                require_conceptual_tags=is_substantive,
-                reuse_hints=reuse_hints,
-                source_filename=source_filename,
-            )
+            window_result = extract_chunk(chunk)
             self._validate_conceptual_tags(
                 window_result.conceptual_tags, is_substantive=is_substantive
             )
@@ -310,12 +322,25 @@ class TaggingService:
                 results[normalized_topic] = topic_result
         return results
 
+    def _build_tagging_budget(
+        self, is_substantive: bool, reuse_hints: Any, source_filename: str | None
+    ) -> PassBudget | None:
+        if self.budget_policy is None:
+            return None
+        render = partial(
+            self._generate_tagging_prompt, reuse_hints=reuse_hints, source_filename=source_filename
+        )
+        schema = SubstantiveWindowTaggingResult if is_substantive else WindowTaggingResult
+        return structured_budget(self.budget_policy, "tagging", render, schema)
+
     def _extract_chunk(
         self,
         chunk: str,
         require_conceptual_tags: bool = True,
         reuse_hints: Any | None = None,
         source_filename: str | None = None,
+        *,
+        budget: PassBudget | None = None,
     ) -> WindowTaggingResult:
         """
         Extracts tags from a single chunk using the command-scoped reasoning setting.
@@ -324,11 +349,12 @@ class TaggingService:
             chunk, reuse_hints=reuse_hints, source_filename=source_filename
         )
         schema = SubstantiveWindowTaggingResult if require_conceptual_tags else WindowTaggingResult
+        options: dict[str, Any] = {"model": self.model_name, "think": self.model_think}
+        if budget is not None:
+            options["budget"] = budget
         try:
-            return self.client.extract_structured(
-                prompt, schema, model=self.model_name, think=self.model_think
-            )
-        except TaggingQualityError:
+            return self.client.extract_structured(prompt, schema, **options)
+        except (SizingError, TaggingQualityError):
             raise
         except Exception as e:
             logger.error(f"Error extracting tags from chunk: {e}")

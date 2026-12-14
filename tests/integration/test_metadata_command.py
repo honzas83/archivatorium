@@ -169,11 +169,12 @@ def test_metadata_command_large_file_date_fallback(
     input_dir, output_dir = temp_dirs
     runner = CliRunner()
 
-    # Create a large file (> 12000 chars)
+    (input_dir / "test.md").unlink()
+    # The conservative counter counts every unspaced ASCII character.
     large_file = input_dir / "large.md"
     content = (
         "Start of document without clear date. "
-        + ("x" * 15000)
+        + ("x" * 32_100)
         + " End of document. Final Date: 2026-12-31."
     )
     large_file.write_text(content)
@@ -207,6 +208,14 @@ def test_metadata_command_large_file_date_fallback(
 
         assert result.exit_code == 0
 
+        assert mock_chat.call_count == 2
+        assert (
+            "Final Date: 2026-12-31"
+            not in mock_chat.call_args_list[0].kwargs["messages"][1]["content"]
+        )
+        assert (
+            "Final Date: 2026-12-31" in mock_chat.call_args_list[1].kwargs["messages"][1]["content"]
+        )
         output_file = output_dir / "large.md"
         assert output_file.exists()
         output_content = output_file.read_text()
@@ -334,3 +343,82 @@ def test_metadata_dry_run_is_non_mutating(
     assert not (output_dir / "pdf" / "source.pdf").exists()
     assert mock_chat.call_count == 0
     assert mock_tags.call_count == 0
+
+
+@pytest.mark.parametrize("case", ["empty", "dry-run", "resume"])
+def test_no_provider_discovery_without_inference(
+    case, tmp_path, hierarchy_file, useful_tags_file, metadata_response_factory, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    from archivatorium.services.llm_budget import ContextLimits
+
+    source = tmp_path / "source"
+    source.mkdir()
+    destination = tmp_path / "results"
+    discover = MagicMock(return_value=ContextLimits(65_536, 2048, "gemma4"))
+    monkeypatch.setattr(
+        "archivatorium.services.ollama_client.OllamaClient.metadata_context", discover
+    )
+    monkeypatch.setattr("ollama.Client.chat", MagicMock(return_value=metadata_response_factory()))
+    monkeypatch.setattr(
+        "archivatorium.services.tagging_service.TaggingService.extract_tags", MagicMock()
+    )
+    args = [
+        "metadata",
+        str(source),
+        str(destination),
+        "--hierarchy-file",
+        str(hierarchy_file),
+        "--tags-file",
+        str(useful_tags_file),
+    ]
+    if case != "empty":
+        (source / "record.md").write_text("Controlled source document.")
+    if case == "resume":
+        assert CliRunner().invoke(cli, args).exit_code == 0
+        assert (destination / "record.md").exists()
+        discover.reset_mock()
+    if case == "dry-run":
+        args += ["--dry-run"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    discover.assert_not_called()
+
+
+@pytest.mark.parametrize("size", [31_999, 32_000, 32_001])
+def test_native_cli_captures_metadata_source_boundaries(
+    size, tmp_path, hierarchy_file, useful_tags_file, metadata_response_factory, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "out"
+    text = ("x" * 10_001 + "AFTER-OLD-CUTOFF").ljust(size, "y")
+    (source / "record.md").write_text(text)
+    chat = MagicMock(return_value=metadata_response_factory())
+    monkeypatch.setattr("ollama.Client.chat", chat)
+    monkeypatch.setattr(
+        "archivatorium.services.tagging_service.TaggingService.extract_tags", MagicMock()
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "metadata",
+            str(source),
+            str(output),
+            "--hierarchy-file",
+            str(hierarchy_file),
+            "--tags-file",
+            str(useful_tags_file),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (output / "record.md").exists()
+    assert chat.call_count == 1
+    request = chat.call_args.kwargs
+    prompt = request["messages"][1]["content"]
+    assert text[:32_000] in prompt
+    assert (text in prompt) == (size <= 32_000)
+    assert request["options"]["num_predict"] == 2048

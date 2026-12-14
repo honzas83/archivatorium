@@ -155,3 +155,36 @@ def test_generated_tag_section_keeps_simple_list_without_provenance(
     assert "source_phrase" not in content
     assert "justification" not in content
     assert "novel:" not in content
+
+
+@pytest.mark.parametrize("size", [32_000, 32_001])
+def test_tagging_budget_preserves_final_window_evidence(hierarchy_file, useful_tags_file, size):
+    from archivatorium.models.metadata import WindowTaggingResult
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits
+    from archivatorium.services.windowing_service import SlidingWindowService
+
+    source = ("Evidence starts here. " + "x" * size)[: size - 8] + "END-ONLY"
+    client = MagicMock()
+
+    def reply(prompt, _schema, **_kwargs):
+        tags = ["nuclear planning", "naval exercises", "arms control"]
+        if "END-ONLY" in prompt:
+            tags.append("missile deployment")
+        return WindowTaggingResult(conceptual_tags=tags)
+
+    client.extract_structured.side_effect = reply
+    policy = BudgetPolicy(lambda: ContextLimits(52_000, 2048), counter=len)
+    service = TaggingService(
+        client,
+        SlidingWindowService(load_encoding=False),
+        hierarchy_file,
+        useful_tags_file,
+        budget_policy=policy,
+    )
+    result = service.extract_tags(source)
+    calls = client.extract_structured.call_args_list
+    assert len(calls) == (1 if size == 32_000 else 2)
+    assert source[:32_000] in calls[0].args[0]
+    assert "END-ONLY" in calls[-1].args[0]
+    assert result.conceptual_tags.count("nuclear-planning") == 1
+    assert "missile-deployment" in result.conceptual_tags

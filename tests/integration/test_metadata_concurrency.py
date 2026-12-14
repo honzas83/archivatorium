@@ -127,3 +127,48 @@ def test_metadata_default_does_not_fork_processor(tmp_path: Path) -> None:
         result = CliRunner().invoke(cli, _metadata_args(tmp_path))
 
     assert result.exit_code == 0, result.output
+
+
+def test_parallel_metadata_shares_native_context_evidence(
+    tmp_path, hierarchy_file, useful_tags_file, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    from archivatorium.models.metadata import MetadataSchema
+    from archivatorium.services.llm_budget import ContextLimits
+    from tests.unit.test_ollama_client import create_mock_ollama_response
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("b.md", "a.md"):
+        (source / name).write_text("Controlled document text.")
+    destination = tmp_path / "out"
+    discover = MagicMock(return_value=ContextLimits(65_536, 2048, "gemma4"))
+    response = create_mock_ollama_response(MetadataSchema(date="2026-01-01").model_dump_json())
+    chat = MagicMock(return_value=response)
+    monkeypatch.setattr(
+        "archivatorium.services.ollama_client.OllamaClient.metadata_context", discover
+    )
+    monkeypatch.setattr("ollama.Client.chat", chat)
+    monkeypatch.setattr(
+        "archivatorium.services.tagging_service.TaggingService.extract_tags", MagicMock()
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "metadata",
+            str(source),
+            str(destination),
+            "--hierarchy-file",
+            str(hierarchy_file),
+            "--tags-file",
+            str(useful_tags_file),
+            "--concurrency",
+            "2",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    discover.assert_called_once_with("gemma4:31b")
+    assert all((destination / name).is_file() for name in ("a.md", "b.md"))
+    assert chat.call_count == 2
+    assert all(call.kwargs["options"]["num_ctx"] == 65_536 for call in chat.call_args_list)

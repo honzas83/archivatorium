@@ -1,7 +1,7 @@
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan
-at specs/042-unified-llm-providers/plan.md
+at specs/043-broaden-llm-limits/plan.md
 <!-- SPECKIT END -->
 
 ## Active Technologies

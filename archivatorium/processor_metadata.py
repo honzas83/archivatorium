@@ -5,6 +5,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,12 @@ from archivatorium.models.metadata import (
     LastDateSchema,
     MetadataSchema,
 )
-from archivatorium.services.llm_client import DEFAULT_MAX_ATTEMPTS, StructuredLLMClient
+from archivatorium.services.llm_budget import BudgetPolicy, SizingError
+from archivatorium.services.llm_client import (
+    DEFAULT_MAX_ATTEMPTS,
+    StructuredLLMClient,
+    structured_budget,
+)
 from archivatorium.services.tagging_service import TaggingService
 from archivatorium.utils.metadata import (
     extract_last_page_header,
@@ -43,9 +49,6 @@ from archivatorium.utils.tag_parser import CanonicalTagParser
 
 logger = logging.getLogger(__name__)
 
-# Constants for context window management
-CHUNK_SIZE = 10000
-LARGE_DOC_THRESHOLD = 12000
 CONCEPTUAL_TAG_PROMOTION_DOCUMENTS = 2
 
 
@@ -104,6 +107,7 @@ class MetadataProcessor:
         input_dir: Path | None = None,
         citekey_mode: str = "stem",
         model_think: ModelThink = MODEL_THINK_DEFAULT,
+        budget_policy: BudgetPolicy | None = None,
     ):
         self.client = ollama_client
         self.output_dir = output_dir
@@ -114,6 +118,7 @@ class MetadataProcessor:
         self.input_dir = input_dir
         self.citekey_mode = citekey_mode
         self.model_think = model_think
+        self.budget_policy = budget_policy
         self.conceptual_tag_counts: Counter[str] = Counter()
         self.established_conceptual_tags: set[str] = set()
         self.topic_counts: Counter[str] = Counter()
@@ -139,6 +144,7 @@ class MetadataProcessor:
             input_dir=self.input_dir,
             citekey_mode=self.citekey_mode,
             model_think=self.model_think,
+            budget_policy=self.budget_policy,
         )
         worker.conceptual_tag_counts = self.conceptual_tag_counts.copy()
         worker.established_conceptual_tags = self.established_conceptual_tags.copy()
@@ -309,10 +315,9 @@ class MetadataProcessor:
     def _build_metadata_prompt(
         self, input_file: Path, cleaned_content: str, frequent_tags: list[str] | None
     ) -> str:
-        first_chunk = cleaned_content[:CHUNK_SIZE]
         return (
             f"Source Filename: {input_file.name}\n\n"
-            f"Document Content (First Part):\n\n{first_chunk}\n\n"
+            f"Document Content (First Part):\n\n{cleaned_content}\n\n"
             "Please extract metadata following these strict rules:\n"
             "1. 'item_type' must be exactly one of: correspondence, report, study, "
             "meeting_minutes, working_paper, schedule, corrigendum, agenda, "
@@ -367,9 +372,20 @@ class MetadataProcessor:
     def _extract_document_metadata(
         self, input_file: Path, cleaned_content: str, frequent_tags: list[str] | None = None
     ) -> ExtractedMetadata:
-        prompt = self._build_metadata_prompt(input_file, cleaned_content, frequent_tags)
+        render = partial(self._build_metadata_prompt, input_file, frequent_tags=frequent_tags)
+        metadata_kwargs: dict[str, Any] = {"think": self.model_think}
+        opening = cleaned_content
+        if self.budget_policy is not None:
+            budget = structured_budget(self.budget_policy, "metadata", render, MetadataSchema)
+            opening = budget.excerpt(cleaned_content)
+            logger.debug(
+                "Metadata uses %s (%d source units)",
+                "full document" if opening == cleaned_content else "opening excerpt",
+                budget.count(opening),
+            )
+            metadata_kwargs["budget"] = budget
         metadata_obj = self.client.extract_structured(
-            prompt, MetadataSchema, think=self.model_think
+            render(opening), MetadataSchema, **metadata_kwargs
         )
         raw_dict = metadata_obj.model_dump()
 
@@ -377,24 +393,36 @@ class MetadataProcessor:
         if pages:
             raw_dict["pages"] = pages
 
-        if not raw_dict.get("date") and len(cleaned_content) > LARGE_DOC_THRESHOLD:
-            logger.debug(f"Date missing from first chunk of {input_file.name}. Scanning end...")
-            last_chunk = cleaned_content[-CHUNK_SIZE:]
-            date_prompt = (
-                f"Document Content (Final Part):\n\n{last_chunk}\n\n"
-                "Extract ONLY the complete official date (YYYY-MM-DD)."
-            )
-            try:
-                date_obj = self.client.extract_structured(
-                    date_prompt, LastDateSchema, think=self.model_think
-                )
-                if date_obj.date:
-                    raw_dict["date"] = date_obj.date
-                    logger.debug(f"Found date at end of document: {date_obj.date}")
-            except Exception as e:
-                logger.warning(f"Secondary date extraction failed: {e}")
+        if not raw_dict.get("date") and opening != cleaned_content:
+            fallback_date = self._extract_ending_date(cleaned_content)
+            if fallback_date:
+                raw_dict["date"] = fallback_date
 
         return ExtractedMetadata(raw_dict=raw_dict)
+
+    def _extract_ending_date(self, source: str) -> str | None:
+        def render(text: str) -> str:
+            return (
+                f"Document Content (Final Part):\n\n{text}\n\n"
+                "Extract ONLY the complete official date (YYYY-MM-DD)."
+            )
+
+        assert self.budget_policy is not None
+        try:
+            budget = structured_budget(self.budget_policy, "date recovery", render, LastDateSchema)
+            ending = budget.excerpt(source, tail=True)
+            logger.debug(
+                "Date recovery uses ending excerpt (%d source units)", budget.count(ending)
+            )
+            date_obj = self.client.extract_structured(
+                render(ending), LastDateSchema, think=self.model_think, budget=budget
+            )
+            return date_obj.date
+        except SizingError as exc:
+            logger.warning("Secondary date extraction skipped: %s", exc)
+        except Exception:  # noqa: BLE001 - keep primary metadata after a date-only failure
+            logger.warning("Secondary date extraction failed")
+        return None
 
     def _source_relative_filename(self, input_file: Path) -> str:
         if self.input_dir:
@@ -648,6 +676,9 @@ class MetadataProcessor:
                 written_file = self._write_output(output_file, new_content)
                 self._ingest_generated_output_tags(written_file, new_content)
                 return True
+            except SizingError as exc:
+                logger.error("Could not size model request for %s: %s", input_file, exc)
+                return False
             except Exception as exc:  # noqa: BLE001 - keep retrying failed documents
                 if attempt == DEFAULT_MAX_ATTEMPTS:
                     logger.error(

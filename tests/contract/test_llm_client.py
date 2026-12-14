@@ -161,3 +161,44 @@ def test_request_and_validation_failures_share_five_attempts(recover):
     assert [
         prompt.count("IMPORTANT: Previous response failed validation:") for prompt in prompts
     ] == [0, 0, 1, 1, 2]
+
+
+def test_budgeted_request_rechecks_prompt_and_uses_one_safe_retry_instruction(caplog):
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits
+    from archivatorium.services.llm_client import structured_budget
+
+    invalid = ModelResponse('{"value":{"private":"DO_NOT_LOG"}}', CompletionState.COMPLETE)
+    valid = ModelResponse('{"value":"ok"}', CompletionState.COMPLETE)
+    transport = _FakeTransport([invalid, invalid, valid])
+    client = LLMClient(transport, default_model="model")
+    policy = BudgetPolicy(lambda: ContextLimits(4096, 512), counter=len)
+    budget = structured_budget(policy, "metadata", "", _Result)
+    assert client.extract_structured("archive text", _Result, budget=budget).value == "ok"
+
+    first, second, third = transport.requests
+    assert second == third
+    assert first.options.output_tokens == 512
+    assert first.options.context_tokens == 4096
+    assert "DO_NOT_LOG" not in second.messages[1].text
+    assert "DO_NOT_LOG" not in caplog.text
+    assert "Previous response failed validation" in second.messages[1].text
+
+
+def test_capacity_failure_does_not_send_or_retry():
+    from archivatorium.services.llm_budget import BudgetPolicy, ContextLimits, SizingError
+    from archivatorium.services.llm_client import structured_budget
+
+    transport = _FakeTransport([SizingError("provider rejected requested context")])
+    client = LLMClient(transport, default_model="model")
+    budget = structured_budget(
+        BudgetPolicy(lambda: ContextLimits(4096, 512), counter=len),
+        "tagging",
+        "",
+        _Result,
+    )
+    with pytest.raises(SizingError, match="exceeds"):
+        client.extract_structured("x" * 4096, _Result, budget=budget)
+    assert not transport.requests
+    with pytest.raises(SizingError, match="rejected"):
+        client.extract_structured("bounded", _Result, budget=budget)
+    assert len(transport.requests) == 1
