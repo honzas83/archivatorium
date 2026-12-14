@@ -1,6 +1,8 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from time import perf_counter
+from typing import cast
 
 import click
 
@@ -9,6 +11,15 @@ from archivatorium.data_model import ProcessingConfig
 from archivatorium.processor_metadata import MetadataProcessor
 from archivatorium.services.indexing_service import IndexEntry, IndexingService
 from archivatorium.services.interlinking_service import InterlinkingService
+from archivatorium.services.llm_client import LLMClient, LLMError
+from archivatorium.services.llm_factory import (
+    LLMCommand,
+    ProviderName,
+    ProviderSelection,
+    build_llm_client,
+    resolve_connection,
+    validate_ocr_configuration,
+)
 from archivatorium.services.ollama_client import OllamaClient
 from archivatorium.services.tagging_service import TaggingService
 from archivatorium.services.windowing_service import SlidingWindowService
@@ -147,7 +158,22 @@ def clean(  # noqa: PLR0913
 @click.argument("input_dir", type=click.Path(exists=True, path_type=Path))
 @click.argument("output_dir", type=click.Path(path_type=Path))
 @click.option("--mask", default="*.md", help="Glob pattern for files to process (default: *.md).")
-@click.option("--model", default="gemma4:31b", help="Ollama model to use.")
+@click.option(
+    "--llm-provider",
+    type=click.Choice(["ollama", "e-infra"]),
+    default="ollama",
+    show_default=True,
+    help="LLM service to use.",
+)
+@click.option("--llm-base-url", help="Provider endpoint URL; --host remains an alias.")
+@click.option(
+    "--llm-api-key-file",
+    type=click.Path(path_type=Path),
+    help="Protected file containing the e-INFRA API token.",
+)
+@click.option(
+    "--model", default=None, help="Model to use (provider-specific default when omitted)."
+)
 @click.option(
     "--model-think",
     type=MODEL_THINK_CHOICE,
@@ -181,12 +207,22 @@ def clean(  # noqa: PLR0913
 )
 @click.option("--overwrite", is_flag=True, help="Overwrite existing output files.")
 @click.option("--dry-run", is_flag=True, help="If set, logs metadata without writing files.")
+@click.option(
+    "--concurrency",
+    type=click.IntRange(min=1, max=4),
+    default=1,
+    show_default=True,
+    help="Maximum Markdown metadata jobs processed in parallel.",
+)
 @click.option("--host", help="Ollama server URL.")
 def metadata(  # noqa: PLR0913
     input_dir: Path,
     output_dir: Path,
     mask: str,
-    model: str,
+    llm_provider: ProviderName,
+    llm_base_url: str | None,
+    llm_api_key_file: Path | None,
+    model: str | None,
     model_think: ModelThink,
     pdf_dir: Path | None,
     vault_root: Path | None,
@@ -195,9 +231,26 @@ def metadata(  # noqa: PLR0913
     citekey_mode: str,
     overwrite: bool,
     dry_run: bool,
+    concurrency: int,
     host: str | None = None,
 ) -> None:
-    """Extract metadata using Ollama and generate sidecar YAML files."""
+    """Extract metadata using the selected LLM and generate archival Markdown."""
+    try:
+        connection = resolve_connection(
+            ProviderSelection(
+                provider=llm_provider,
+                command=LLMCommand.METADATA,
+                endpoint_input=llm_base_url,
+                legacy_host=host,
+                model_input=model,
+                credential_file=llm_api_key_file,
+            )
+        )
+        llm_client = build_llm_client(connection, ollama_client_factory=OllamaClient)
+    except LLMError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    resolved_model = connection.model
     effective_vault_root = vault_root or output_dir
     effective_pdf_dir = pdf_dir or output_dir
 
@@ -205,19 +258,18 @@ def metadata(  # noqa: PLR0913
     if template_dir.exists() and not dry_run:
         initialize_vault_from_template(template_dir, output_dir)
 
-    ollama_client = OllamaClient(model=model, host=host)
     windowing_service = SlidingWindowService()
     tagging_service = TaggingService(
-        ollama_client=ollama_client,
+        ollama_client=llm_client,
         windowing_service=windowing_service,
         themes_path=hierarchy_file,
         useful_tags_path=tags_file,
-        model_name=model,
+        model_name=resolved_model,
         model_think=model_think,
     )
 
     processor = MetadataProcessor(
-        ollama_client=ollama_client,
+        ollama_client=llm_client,
         output_dir=output_dir,
         overwrite=overwrite,
         vault_root=effective_vault_root,
@@ -235,39 +287,105 @@ def metadata(  # noqa: PLR0913
         click.echo("No files found to process.")
         return
 
-    with click.progressbar(files, label="Processing files") as bar:
-        for input_file in bar:
+    def process_non_metadata_file(input_file: Path) -> None:
+        relative_path = input_file.relative_to(input_dir)
+        output_file = output_dir / relative_path
+        is_md = input_file.suffix.lower() == ".md"
+        is_filtered = input_file.name.endswith(".filtered.md")
+        is_pdf = input_file.suffix.lower() == ".pdf"
+
+        if is_md and not is_filtered:
+            mirror_file(input_file, output_file)
+        elif is_pdf:
+            pdf_output_file = processor.get_mirrored_pdf_path(input_file)
+            if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
+                raise ValueError(f"Ambiguous mirrored PDF target already exists: {pdf_output_file}")
+            mirror_file(input_file, pdf_output_file)
+        else:
+            mirror_file(input_file, output_file)
+
+    if concurrency == 1 or dry_run:
+        with click.progressbar(files, label="Processing files") as bar:
+            for input_file in bar:
+                relative_path = input_file.relative_to(input_dir)
+                output_file = output_dir / relative_path
+
+                try:
+                    is_md = input_file.suffix.lower() == ".md"
+                    is_filtered = input_file.name.endswith(".filtered.md")
+                    is_pdf = input_file.suffix.lower() == ".pdf"
+
+                    if dry_run:
+                        click.echo(f"\n[DRY-RUN] Would consider {relative_path}")
+                        continue
+
+                    if is_md and not is_filtered and input_file in matching_markdown:
+                        # Get 50 most frequent tags
+                        frequent_tags = [
+                            tag for tag, _ in processor.conceptual_tag_counts.most_common(50)
+                        ]
+                        processor.process_file(input_file, output_file, frequent_tags)
+                    elif is_md and not is_filtered:
+                        mirror_file(input_file, output_file)
+                    elif is_pdf:
+                        pdf_output_file = processor.get_mirrored_pdf_path(input_file)
+                        if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
+                            raise ValueError(
+                                f"Ambiguous mirrored PDF target already exists: {pdf_output_file}"
+                            )
+                        mirror_file(input_file, pdf_output_file)
+                    else:
+                        mirror_file(input_file, output_file)
+                except Exception as e:
+                    click.echo(f"\nError processing {relative_path}: {e}", err=True)
+        return
+
+    metadata_files = [
+        input_file
+        for input_file in files
+        if input_file.suffix.lower() == ".md"
+        and not input_file.name.endswith(".filtered.md")
+        and input_file in matching_markdown
+    ]
+    metadata_file_set = set(metadata_files)
+    frequent_tags = [tag for tag, _ in processor.conceptual_tag_counts.most_common(50)]
+
+    with click.progressbar(length=len(files), label="Processing files") as parallel_bar:
+        for input_file in files:
+            if input_file in metadata_file_set:
+                continue
             relative_path = input_file.relative_to(input_dir)
-            output_file = output_dir / relative_path
-
             try:
-                is_md = input_file.suffix.lower() == ".md"
-                is_filtered = input_file.name.endswith(".filtered.md")
-                is_pdf = input_file.suffix.lower() == ".pdf"
-
-                if dry_run:
-                    click.echo(f"\n[DRY-RUN] Would consider {relative_path}")
-                    continue
-
-                if is_md and not is_filtered and input_file in matching_markdown:
-                    # Get 50 most frequent tags
-                    frequent_tags = [
-                        tag for tag, _ in processor.conceptual_tag_counts.most_common(50)
-                    ]
-                    processor.process_file(input_file, output_file, frequent_tags)
-                elif is_md and not is_filtered:
-                    mirror_file(input_file, output_file)
-                elif is_pdf:
-                    pdf_output_file = processor.get_mirrored_pdf_path(input_file)
-                    if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
-                        raise ValueError(
-                            f"Ambiguous mirrored PDF target already exists: {pdf_output_file}"
-                        )
-                    mirror_file(input_file, pdf_output_file)
-                else:
-                    mirror_file(input_file, output_file)
+                process_non_metadata_file(input_file)
             except Exception as e:
                 click.echo(f"\nError processing {relative_path}: {e}", err=True)
+            parallel_bar.update(1)
+
+        def process_metadata_file(input_file: Path) -> tuple[Path, bool]:
+            worker = processor.fork_for_parallel_document()
+            relative_path = input_file.relative_to(input_dir)
+            succeeded = worker.process_file(
+                input_file,
+                output_dir / relative_path,
+                frequent_tags,
+            )
+            return relative_path, succeeded
+
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            futures = {
+                executor.submit(process_metadata_file, input_file): input_file
+                for input_file in metadata_files
+            }
+            for future in as_completed(futures):
+                input_file = futures[future]
+                relative_path = input_file.relative_to(input_dir)
+                try:
+                    completed_path, succeeded = future.result()
+                    if succeeded:
+                        processor.ingest_parallel_output(output_dir / completed_path)
+                except Exception as exc:
+                    click.echo(f"\nError processing {relative_path}: {exc}", err=True)
+                parallel_bar.update(1)
 
 
 @cli.command()
@@ -332,10 +450,28 @@ def interlink(
 @cli.command()
 @click.argument("input_dir", type=click.Path(exists=True, path_type=Path))
 @click.argument("output_dir", type=click.Path(path_type=Path))
+@click.option(
+    "--llm-provider",
+    type=click.Choice(["ollama", "e-infra"]),
+    default="ollama",
+    show_default=True,
+    help="LLM service to use.",
+)
+@click.option("--llm-base-url", help="Provider endpoint URL; --host remains an alias.")
+@click.option(
+    "--llm-api-key-file",
+    type=click.Path(path_type=Path),
+    help="Protected file containing the e-INFRA API token.",
+)
 @click.option("--host", help="Ollama server URL.")
 @click.option("--user", help="DigestAuth username.")
 @click.option("--password", help="DigestAuth password.")
-@click.option("--model", default="qwen3.5:9b", show_default=True, help="VLM model to use.")
+@click.option(
+    "--model",
+    default=None,
+    show_default="qwen3.5:9b for Ollama; qwen3.8-27b for e-INFRA",
+    help="VLM model to use.",
+)
 @click.option(
     "--mode",
     type=click.Choice(["standard", "qwen38", "glm", "firered"]),
@@ -384,6 +520,13 @@ def interlink(
 )
 @click.option("--dpi", type=int, default=300, show_default=True, help="DPI for page rendering.")
 @click.option(
+    "--concurrency",
+    type=click.IntRange(min=1, max=4),
+    default=1,
+    show_default=True,
+    help="Maximum PDF OCR jobs processed in parallel.",
+)
+@click.option(
     "--no-page-header",
     is_flag=True,
     help="Do not include Page headers in the output.",
@@ -391,10 +534,13 @@ def interlink(
 def ocr(  # noqa: PLR0913
     input_dir: Path,
     output_dir: Path,
+    llm_provider: ProviderName,
+    llm_base_url: str | None,
+    llm_api_key_file: Path | None,
     host: str | None,
     user: str | None,
     password: str | None,
-    model: str,
+    model: str | None,
     mode: str,
     temperature: float | None,
     top_p: float | None,
@@ -404,29 +550,65 @@ def ocr(  # noqa: PLR0913
     num_predict: int | None,
     model_think: ModelThink,
     dpi: int,
+    concurrency: int,
     no_page_header: bool,
 ) -> None:
-    """OCR multipage PDF files using Ollama (VLM) → Markdown."""
+    """OCR multipage PDF files using the selected vision model."""
     started_at = perf_counter()
     overall_attempted_pages = 0
     try:
         from archivatorium.ocr_engine import OCREngine
 
-        engine = OCREngine(
-            host=host,
-            user=user,
-            password=password,
-            model=model,
-            dpi=dpi,
-            mode=mode,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            repeat_penalty=repeat_penalty,
-            repeat_last_n=repeat_last_n,
-            num_predict=num_predict,
-            model_think=model_think,
-        )
+        try:
+            connection = resolve_connection(
+                ProviderSelection(
+                    provider=llm_provider,
+                    command=LLMCommand.OCR,
+                    endpoint_input=llm_base_url,
+                    legacy_host=host,
+                    model_input=model,
+                    credential_file=llm_api_key_file,
+                )
+            )
+            validate_ocr_configuration(
+                connection,
+                mode=mode,
+                user=user,
+                password=password,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                repeat_last_n=repeat_last_n,
+                num_predict=num_predict,
+            )
+            llm_client = (
+                cast(LLMClient, build_llm_client(connection))
+                if connection.provider == "e-infra"
+                else None
+            )
+        except LLMError as exc:
+            raise click.UsageError(str(exc)) from exc
+
+        def build_ocr_engine() -> OCREngine:
+            return OCREngine(
+                host=connection.endpoint,
+                user=user,
+                password=password,
+                model=connection.model,
+                dpi=dpi,
+                mode=mode,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                repeat_last_n=repeat_last_n,
+                num_predict=num_predict,
+                model_think=model_think,
+                llm_client=llm_client,
+            )
+
+        engine = build_ocr_engine() if concurrency == 1 else None
 
         # Recursively find pdf files
         pdf_files = sorted(list(input_dir.rglob("*")))
@@ -437,21 +619,59 @@ def ocr(  # noqa: PLR0913
             return
 
         click.echo(f"Found {len(pdf_files)} PDF files to process.")
-        with click.progressbar(pdf_files, label="Processing PDFs") as bar:
-            for pdf_file in bar:
+        if concurrency == 1:
+            assert engine is not None
+            with click.progressbar(pdf_files, label="Processing PDFs") as bar:
+                for pdf_file in bar:
+                    rel_path = pdf_file.relative_to(input_dir)
+                    output_md = output_dir / rel_path.with_suffix(".md")
+                    try:
+                        engine.run_ocr(
+                            input_pdf=pdf_file,
+                            output_md=output_md,
+                            page_header=not no_page_header,
+                        )
+                    except Exception as e:
+                        click.echo(f"\nError processing {rel_path}: {e}", err=True)
+                    finally:
+                        overall_attempted_pages += engine.last_run_attempted_pages
+                        _log_ocr_cumulative_timing(started_at, overall_attempted_pages)
+            return
+
+        def process_pdf(pdf_file: Path) -> tuple[Path, int, Exception | None]:
+            engine = build_ocr_engine()
+            rel_path = pdf_file.relative_to(input_dir)
+            output_md = output_dir / rel_path.with_suffix(".md")
+            error: Exception | None = None
+            try:
+                engine.run_ocr(
+                    input_pdf=pdf_file,
+                    output_md=output_md,
+                    page_header=not no_page_header,
+                )
+            except Exception as exc:
+                error = exc
+            return rel_path, engine.last_run_attempted_pages, error
+
+        with (
+            ThreadPoolExecutor(max_workers=concurrency) as executor,
+            click.progressbar(length=len(pdf_files), label="Processing PDFs") as parallel_bar,
+        ):
+            futures = {executor.submit(process_pdf, pdf_file): pdf_file for pdf_file in pdf_files}
+            for future in as_completed(futures):
+                pdf_file = futures[future]
                 rel_path = pdf_file.relative_to(input_dir)
-                output_md = output_dir / rel_path.with_suffix(".md")
+                attempted_pages = 0
+                error: Exception | None = None
                 try:
-                    engine.run_ocr(
-                        input_pdf=pdf_file,
-                        output_md=output_md,
-                        page_header=not no_page_header,
-                    )
-                except Exception as e:
-                    click.echo(f"\nError processing {rel_path}: {e}", err=True)
-                finally:
-                    overall_attempted_pages += engine.last_run_attempted_pages
-                    _log_ocr_cumulative_timing(started_at, overall_attempted_pages)
+                    rel_path, attempted_pages, error = future.result()
+                except Exception as exc:
+                    error = exc
+                if error is not None:
+                    click.echo(f"\nError processing {rel_path}: {error}", err=True)
+                overall_attempted_pages += attempted_pages
+                _log_ocr_cumulative_timing(started_at, overall_attempted_pages)
+                parallel_bar.update(1)
     finally:
         _log_ocr_overall_timing(started_at, overall_attempted_pages)
 

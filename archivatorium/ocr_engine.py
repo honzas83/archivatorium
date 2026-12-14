@@ -11,6 +11,16 @@ from ollama import Client
 from pdf2image import convert_from_path
 from PyPDF2 import PdfReader
 
+from archivatorium.services.llm_client import (
+    DEFAULT_MAX_ATTEMPTS,
+    GenerationOptions,
+    LLMClient,
+    LLMError,
+    ModelMessage,
+    ModelRequest,
+    ReasoningDirective,
+)
+from archivatorium.services.ollama_client import OllamaTransport
 from archivatorium.utils.model_think import MODEL_THINK_DEFAULT, ModelThink
 
 logger = logging.getLogger("archivatorium.ocr_engine")
@@ -269,6 +279,7 @@ class OCREngine:
         repeat_last_n: int | None = None,
         num_predict: int | None = None,
         model_think: ModelThink = MODEL_THINK_DEFAULT,
+        llm_client: LLMClient | None = None,
     ):
         self.host = host or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
         self.user = user or os.environ.get("OLLAMA_USER")
@@ -287,7 +298,14 @@ class OCREngine:
             num_predict=num_predict,
         )
         self.last_run_attempted_pages = 0
-        self.client = self._build_client()
+        self.client: Client | None
+        if llm_client is None:
+            self.client = self._build_client()
+            self.llm_client = LLMClient(OllamaTransport(self.client), self.model)
+        else:
+            self.client = None
+            self.llm_client = llm_client
+        self.provider = self.llm_client.provider
 
     def _build_client(self) -> Client:
         timeout = httpx.Timeout(240.0)
@@ -334,31 +352,40 @@ class OCREngine:
         image_path: Path,
         last_text: str = "",
         num_ctx: int = 8192,
-        retry: int = 3,
+        retry: int = DEFAULT_MAX_ATTEMPTS,
         retry_backoff: float = 2.0,
     ) -> str:
         messages = self._build_messages(image_path, last_text)
         request_kwargs = self._build_chat_request(messages, num_ctx)
+        request = self._to_model_request(request_kwargs)
 
         last_err = None
-        for attempt in range(1, retry + 1):
+        total_attempts = retry
+        for attempt in range(1, total_attempts + 1):
             try:
-                logger.info("Calling Ollama (attempt %d) for image %s", attempt, image_path.name)
-                resp = self.client.chat(**request_kwargs)
-                # handle both dict and object response formats
-                content = getattr(resp, "message", {}).get("content", "")
-                if not content and isinstance(resp, dict):
-                    content = resp.get("message", {}).get("content", "")
-                normalized_content = normalize_ocr_response(content or "")
+                if self.provider == "ollama":
+                    logger.info(
+                        "Calling Ollama (attempt %d) for image %s", attempt, image_path.name
+                    )
+                else:
+                    logger.info(
+                        "Calling e-INFRA (attempt %d) for image %s", attempt, image_path.name
+                    )
+                response = self.llm_client.generate_text(request)
+                normalized_content = normalize_ocr_response(response.visible_text)
                 logger.info(
                     "Received %d characters of OCR text from model", len(normalized_content)
                 )
                 return normalized_content
             except Exception as e:
                 last_err = e
-                logger.warning("Ollama call failed on attempt %d: %s", attempt, e)
-                if attempt < retry:
-                    sleep_s = retry_backoff**attempt
+                if self.provider == "ollama":
+                    logger.warning("Ollama call failed on attempt %d: %s", attempt, e)
+                else:
+                    logger.warning("e-INFRA call failed for image %s: %s", image_path.name, e)
+                if attempt < total_attempts:
+                    delay = e.retry_after if isinstance(e, LLMError) else None
+                    sleep_s = delay if delay is not None else retry_backoff**attempt
                     logger.info("Retrying in %.1f s", sleep_s)
                     time.sleep(sleep_s)
                 else:
@@ -367,6 +394,39 @@ class OCREngine:
         if last_err:
             raise last_err
         return ""
+
+    def _to_model_request(self, request: dict[str, Any]) -> ModelRequest:
+        native_options = request["options"]
+        messages = tuple(
+            ModelMessage(
+                role=message["role"],
+                text=message["content"],
+                images=tuple(Path(image) for image in message.get("images", [])),
+            )
+            for message in request["messages"]
+        )
+        if "think" not in request:
+            reasoning = ReasoningDirective.omitted()
+        elif request["think"] is False:
+            reasoning = ReasoningDirective.disabled()
+        else:
+            reasoning = ReasoningDirective.effort(request["think"])
+        return ModelRequest(
+            model=request["model"],
+            messages=messages,
+            options=GenerationOptions(
+                temperature=native_options.get("temperature"),
+                top_p=native_options.get("top_p"),
+                top_k=native_options.get("top_k"),
+                repeat_penalty=native_options.get("repeat_penalty"),
+                repeat_last_n=native_options.get("repeat_last_n"),
+                output_tokens=native_options.get("num_predict"),
+                context_tokens=native_options.get("num_ctx"),
+                explicit_fields=frozenset(native_options),
+            ),
+            reasoning=reasoning,
+            delivery="incremental" if self.provider == "e-infra" else "complete",
+        )
 
     def _build_messages(self, image_path: Path, last_text: str) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
@@ -440,50 +500,53 @@ class OCREngine:
             all_pages = dict(existing_pages)
             last_text = ""
 
-            for i in range(s, e + 1):
-                # Check if this page is already successfully recognized
-                existing_text = all_pages.get(i, "").strip()
-                if existing_text:
-                    logger.info("Skipping page %d (already recognized)", i)
-                    last_text = existing_text
-                    continue
+            try:
+                for i in range(s, e + 1):
+                    # Check if this page is already successfully recognized
+                    existing_text = all_pages.get(i, "").strip()
+                    if existing_text:
+                        logger.info("Skipping page %d (already recognized)", i)
+                        last_text = existing_text
+                        continue
 
-                attempted_pages += 1
-                logger.info("Processing page %d/%d", i - s + 1, e - s + 1)
-                png_path = None
-                try:
-                    png_path = self.render_pdf_page_to_png(input_pdf, i)
-                    # Context is the previous page's content
-                    context_text = ""
-                    if self.profile.include_previous_page_context:
-                        context_text = last_text or all_pages.get(i - 1, "")
-                    text = self.ocr_single_page(
-                        image_path=png_path,
-                        last_text=context_text,
-                        num_ctx=8192 * 3,
-                    )
-                    all_pages[i] = text.strip()
-                    last_text = text
-                finally:
-                    if png_path and png_path.exists():
-                        try:
-                            png_path.unlink()
-                            logger.debug("Removed temporary file %s", png_path)
-                        except Exception as ex:
-                            logger.warning("Failed to remove temporary file %s: %s", png_path, ex)
+                    attempted_pages += 1
+                    logger.info("Processing page %d/%d", i - s + 1, e - s + 1)
+                    png_path = None
+                    try:
+                        png_path = self.render_pdf_page_to_png(input_pdf, i)
+                        # Context is the previous page's content
+                        context_text = ""
+                        if self.profile.include_previous_page_context:
+                            context_text = last_text or all_pages.get(i - 1, "")
+                        text = self.ocr_single_page(
+                            image_path=png_path,
+                            last_text=context_text,
+                            num_ctx=8192 * 3,
+                        )
+                        all_pages[i] = text.strip()
+                        last_text = text
+                    finally:
+                        if png_path and png_path.exists():
+                            try:
+                                png_path.unlink()
+                                logger.debug("Removed temporary file %s", png_path)
+                            except Exception as ex:
+                                logger.warning(
+                                    "Failed to remove temporary file %s: %s", png_path, ex
+                                )
+            finally:
+                # 3) Merge and sort all pages
+                sorted_keys = sorted(all_pages.keys())
+                chunks = []
+                for k in sorted_keys:
+                    header = f"\n\n---\n\n# Page {k}\n\n" if page_header else "\n\n---\n\n"
+                    chunks.append(header + all_pages[k])
 
-            # 3) Merge and sort all pages
-            sorted_keys = sorted(all_pages.keys())
-            chunks = []
-            for k in sorted_keys:
-                header = f"\n\n---\n\n# Page {k}\n\n" if page_header else "\n\n---\n\n"
-                chunks.append(header + all_pages[k])
-
-            merged = "".join(chunks).lstrip()
-            if output_md:
-                output_md.parent.mkdir(parents=True, exist_ok=True)
-                output_md.write_text(merged, encoding="utf-8")
-                logger.info("Saved output to %s", output_md)
+                merged = "".join(chunks).lstrip()
+                if output_md and (all_pages or not attempted_pages):
+                    output_md.parent.mkdir(parents=True, exist_ok=True)
+                    output_md.write_text(merged, encoding="utf-8")
+                    logger.info("Saved output to %s", output_md)
 
             logger.info("OCR finished successfully")
             return merged

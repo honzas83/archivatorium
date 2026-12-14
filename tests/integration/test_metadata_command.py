@@ -109,7 +109,9 @@ def test_metadata_command_with_host(
         )
 
         assert result.exit_code == 0
-        mock_client_class.assert_called_once_with(model="gemma4:31b", host="http://custom-ollama-host:11434")
+        mock_client_class.assert_called_once_with(
+            model="gemma4:31b", host="http://custom-ollama-host:11434"
+        )
 
 
 def test_metadata_command_outputs_leading_item_type(

@@ -1,5 +1,7 @@
 import logging
 import re
+import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
@@ -17,7 +19,7 @@ from archivatorium.models.metadata import (
     LastDateSchema,
     MetadataSchema,
 )
-from archivatorium.services.ollama_client import OllamaClient
+from archivatorium.services.llm_client import DEFAULT_MAX_ATTEMPTS, StructuredLLMClient
 from archivatorium.services.tagging_service import TaggingService
 from archivatorium.utils.metadata import (
     extract_last_page_header,
@@ -93,7 +95,7 @@ class TaggingReuseHints:
 class MetadataProcessor:
     def __init__(  # noqa: PLR0913
         self,
-        ollama_client: OllamaClient,
+        ollama_client: StructuredLLMClient,
         output_dir: Path,
         overwrite: bool = False,
         vault_root: Path | None = None,
@@ -123,6 +125,36 @@ class MetadataProcessor:
         }
         self.scanned_files_tags: dict[Path, CanonicalTags] = {}
         self._preflight_done = False
+
+    def fork_for_parallel_document(self) -> "MetadataProcessor":
+        """Create an isolated document worker from the completed preflight snapshot."""
+
+        worker = MetadataProcessor(
+            ollama_client=self.client,
+            output_dir=self.output_dir,
+            overwrite=self.overwrite,
+            vault_root=self.vault_root,
+            pdf_dir=self.pdf_dir,
+            tagging_service=self.tagging_service,
+            input_dir=self.input_dir,
+            citekey_mode=self.citekey_mode,
+            model_think=self.model_think,
+        )
+        worker.conceptual_tag_counts = self.conceptual_tag_counts.copy()
+        worker.established_conceptual_tags = self.established_conceptual_tags.copy()
+        worker.topic_counts = self.topic_counts.copy()
+        worker.entity_counts = {
+            entity_type: counts.copy() for entity_type, counts in self.entity_counts.items()
+        }
+        worker.scanned_files_tags = self.scanned_files_tags.copy()
+        worker._preflight_done = True
+        return worker
+
+    def ingest_parallel_output(self, output_file: Path) -> None:
+        """Reconcile one successful worker output into the command-level counters."""
+
+        markdown_file = output_file.with_suffix(".md")
+        self._update_file_counters(markdown_file, safe_read_text(markdown_file))
 
     def get_mirrored_pdf_path(self, input_file: Path) -> Path:
         """Return the generated vault location for a source PDF beside its Markdown."""
@@ -574,7 +606,12 @@ class MetadataProcessor:
     def _write_output(self, output_file: Path, content: str) -> Path:
         output_file = output_file.with_suffix(".md")
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_text(content, encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=output_file.parent) as temp_dir:
+            temp_path = Path(temp_dir) / output_file.name
+            temp_path.write_text(content, encoding="utf-8")
+            if output_file.exists():
+                temp_path.chmod(output_file.stat().st_mode & 0o777)
+            temp_path.replace(output_file)
         return output_file
 
     def _ingest_generated_output_tags(self, output_file: Path, content: str) -> None:
@@ -587,28 +624,41 @@ class MetadataProcessor:
         Processes a single file: extracts metadata and writes to output.
         """
         output_file = output_file.with_suffix(".md")
-        if self._skip_existing_output(input_file, output_file):
-            return False
-
-        try:
-            raw_content = self._read_source(input_file)
-            parsed = self._parse_source_and_strip_generated_sections(raw_content)
-            extracted = self._extract_document_metadata(
-                input_file, parsed.cleaned_content, frequent_tags
-            )
-            tag_sections = self._extract_generated_tags(parsed.cleaned_content, input_file)
-            metadata = self._reconcile_metadata_and_tags(
-                parsed.existing_metadata, extracted, input_file, output_file
-            )
-            frontmatter = self._render_frontmatter(metadata)
-            callouts = self._render_callouts(frontmatter, tag_sections, parsed.cleaned_content)
-            new_content = self._assemble_output(frontmatter, callouts)
-            written_file = self._write_output(output_file, new_content)
-            self._ingest_generated_output_tags(written_file, new_content)
-            return True
-        except Exception as e:
-            logger.error(f"Error processing {input_file}: {e}")
-            return False
+        parsed = extracted = tag_sections = None
+        for attempt in range(1, DEFAULT_MAX_ATTEMPTS + 1):
+            try:
+                if parsed is None:
+                    if self._skip_existing_output(input_file, output_file):
+                        return False
+                    parsed = self._parse_source_and_strip_generated_sections(
+                        self._read_source(input_file)
+                    )
+                if extracted is None:
+                    extracted = self._extract_document_metadata(
+                        input_file, parsed.cleaned_content, frequent_tags
+                    )
+                if tag_sections is None:
+                    tag_sections = self._extract_generated_tags(parsed.cleaned_content, input_file)
+                metadata = self._reconcile_metadata_and_tags(
+                    parsed.existing_metadata, extracted, input_file, output_file
+                )
+                frontmatter = self._render_frontmatter(metadata)
+                callouts = self._render_callouts(frontmatter, tag_sections, parsed.cleaned_content)
+                new_content = self._assemble_output(frontmatter, callouts)
+                written_file = self._write_output(output_file, new_content)
+                self._ingest_generated_output_tags(written_file, new_content)
+                return True
+            except Exception as exc:  # noqa: BLE001 - keep retrying failed documents
+                if attempt == DEFAULT_MAX_ATTEMPTS:
+                    logger.error(
+                        "Error processing %s after %d attempts: %s", input_file, attempt, exc
+                    )
+                    return False
+                logger.warning(
+                    "Retrying %s after document attempt %d: %s", input_file, attempt, exc
+                )
+                time.sleep(attempt)
+        return False
 
     def get_files(
         self, input_dir: Path, mask: str = "*.md", recursive: bool = True, all_files: bool = False
@@ -716,11 +766,11 @@ class MetadataProcessor:
 
     def _update_file_counters(self, file_path: Path, new_content: str) -> None:
         """Subtracts old tags for a file and adds new tags to the global counters."""
+        parser = CanonicalTagParser()
+        new_tags = parser.parse_text(new_content, file_path=file_path)
         if file_path in self.scanned_files_tags:
             old_tags = self.scanned_files_tags[file_path]
             self._subtract_tags_from_counters(old_tags)
 
-        parser = CanonicalTagParser()
-        new_tags = parser.parse_text(new_content, file_path=file_path)
         self._add_tags_to_counters(new_tags)
         self.scanned_files_tags[file_path] = new_tags

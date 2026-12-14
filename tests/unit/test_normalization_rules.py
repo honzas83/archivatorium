@@ -94,5 +94,3 @@ def test_real_unifications_file():
         for rule in rules:
             current = re.sub(rule["pattern"], rule["replacement"], current, flags=re.IGNORECASE)
         assert current == expected
-
-

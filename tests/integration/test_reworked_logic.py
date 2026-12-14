@@ -23,7 +23,14 @@ def test_reworked_logic_integration(tmp_path: Path) -> None:
 
     # Run with frequency file generation
     freq_file = "my_freq.txt"
-    argv = ["archivatorium", "clean", str(input_dir), str(output_dir), "--frequency-file", freq_file]
+    argv = [
+        "archivatorium",
+        "clean",
+        str(input_dir),
+        str(output_dir),
+        "--frequency-file",
+        freq_file,
+    ]
     with patch.object(sys, "argv", argv):
         try:
             main()
@@ -73,7 +80,9 @@ def test_reworked_logic_integration(tmp_path: Path) -> None:
 
     output_dir_structural = tmp_path / "output_structural"
     with patch.object(
-        sys, "argv", ["archivatorium", "clean", str(input_dir_structural), str(output_dir_structural)]
+        sys,
+        "argv",
+        ["archivatorium", "clean", str(input_dir_structural), str(output_dir_structural)],
     ):
         try:
             main()
