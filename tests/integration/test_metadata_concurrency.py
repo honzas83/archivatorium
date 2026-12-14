@@ -172,3 +172,32 @@ def test_parallel_metadata_shares_native_context_evidence(
     assert all((destination / name).is_file() for name in ("a.md", "b.md"))
     assert chat.call_count == 2
     assert all(call.kwargs["options"]["num_ctx"] == 65_536 for call in chat.call_args_list)
+
+
+@pytest.mark.parametrize("concurrency", ["1", "2"])
+def test_metadata_progress_counts_only_selected_markdown(tmp_path: Path, concurrency: str) -> None:
+    args = _metadata_args(tmp_path)
+    source, output = tmp_path / "input", tmp_path / "output"
+    (source / "one.pdf").write_bytes(b"synthetic pdf")
+    (source / "one.filtered.md").write_text("sidecar", encoding="utf-8")
+    (source / "asset.txt").write_text("asset", encoding="utf-8")
+    bar = MagicMock()
+    bar.__enter__.return_value = bar
+
+    with (
+        patch("archivatorium.cli.click.progressbar", return_value=bar) as progressbar,
+        patch("archivatorium.cli.TaggingService"),
+        patch(
+            "archivatorium.cli.MetadataProcessor.process_file", return_value=False
+        ) as process_file,
+    ):
+        result = CliRunner().invoke(cli, args + ["--mask", "one*.md", "--concurrency", concurrency])
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    progressbar.assert_called_once_with(length=1, label="Processing Markdown")
+    bar.update.assert_called_once_with(1)
+    process_file.assert_called_once()
+    assert process_file.call_args.args[0] == source / "one.md"
+    assert (output / "pdf" / "one.pdf").samefile(source / "one.pdf")
+    for name in ("two.md", "one.filtered.md", "asset.txt"):
+        assert (output / name).read_bytes() == (source / name).read_bytes()

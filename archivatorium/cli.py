@@ -489,34 +489,9 @@ def metadata(  # noqa: PLR0913
         click.echo("No files found to process.")
         return
 
-    def process_non_metadata_file(input_file: Path) -> None:
-        if input_file.suffix.lower() != ".pdf":
-            copy_file(input_file, output_dir / input_file.relative_to(input_dir))
-
-    if concurrency == 1 or dry_run:
-        with click.progressbar(files, label="Processing files") as bar:
-            for input_file in bar:
-                relative_path = input_file.relative_to(input_dir)
-                output_file = output_dir / relative_path
-
-                try:
-                    is_md = input_file.suffix.lower() == ".md"
-                    is_filtered = input_file.name.endswith(".filtered.md")
-
-                    if dry_run:
-                        click.echo(f"\n[DRY-RUN] Would consider {relative_path}")
-                        continue
-
-                    if is_md and not is_filtered and input_file in matching_markdown:
-                        # Get 50 most frequent tags
-                        frequent_tags = [
-                            tag for tag, _ in processor.conceptual_tag_counts.most_common(50)
-                        ]
-                        processor.process_file(input_file, output_file, frequent_tags)
-                    else:
-                        process_non_metadata_file(input_file)
-                except Exception as e:
-                    click.echo(f"\nError processing {relative_path}: {e}", err=True)
+    if dry_run:
+        for input_file in files:
+            click.echo(f"[DRY-RUN] Would consider {input_file.relative_to(input_dir)}")
         return
 
     metadata_files = [
@@ -527,18 +502,33 @@ def metadata(  # noqa: PLR0913
         and input_file in matching_markdown
     ]
     metadata_file_set = set(metadata_files)
-    frequent_tags = [tag for tag, _ in processor.conceptual_tag_counts.most_common(50)]
+    for input_file in files:
+        if input_file in metadata_file_set or input_file.suffix.lower() == ".pdf":
+            continue
+        relative_path = input_file.relative_to(input_dir)
+        try:
+            copy_file(input_file, output_dir / relative_path)
+        except Exception as e:
+            click.echo(f"\nError processing {relative_path}: {e}", err=True)
 
-    with click.progressbar(length=len(files), label="Processing files") as parallel_bar:
-        for input_file in files:
-            if input_file in metadata_file_set:
-                continue
-            relative_path = input_file.relative_to(input_dir)
-            try:
-                process_non_metadata_file(input_file)
-            except Exception as e:
-                click.echo(f"\nError processing {relative_path}: {e}", err=True)
-            parallel_bar.update(1)
+    if not metadata_files:
+        return
+
+    with click.progressbar(length=len(metadata_files), label="Processing Markdown") as bar:
+        if concurrency == 1:
+            for input_file in metadata_files:
+                relative_path = input_file.relative_to(input_dir)
+                try:
+                    frequent_tags = [
+                        tag for tag, _ in processor.conceptual_tag_counts.most_common(50)
+                    ]
+                    processor.process_file(input_file, output_dir / relative_path, frequent_tags)
+                except Exception as e:
+                    click.echo(f"\nError processing {relative_path}: {e}", err=True)
+                bar.update(1)
+            return
+
+        frequent_tags = [tag for tag, _ in processor.conceptual_tag_counts.most_common(50)]
 
         def process_metadata_file(input_file: Path) -> tuple[Path, bool]:
             worker = processor.fork_for_parallel_document()
@@ -564,7 +554,7 @@ def metadata(  # noqa: PLR0913
                         processor.ingest_parallel_output(output_dir / completed_path)
                 except Exception as exc:
                     click.echo(f"\nError processing {relative_path}: {exc}", err=True)
-                parallel_bar.update(1)
+                bar.update(1)
 
 
 @cli.command()
