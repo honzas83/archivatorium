@@ -269,9 +269,7 @@ def test_einfra_multipage_ocr_preserves_layout_context_and_resume(tmp_path: Path
     assert all(request.delivery == "incremental" for request in fake.requests)
     assert "PAGE ONE" in fake.requests[1].messages[-1].text
     saved = (tmp_path / "ocr-output" / "document.md").read_text(encoding="utf-8")
-    assert (
-        parse_frontmatter(saved)[1] == "---\n\n# Page 1\n\nPAGE ONE\n\n---\n\n# Page 2\n\nPAGE TWO"
-    )
+    assert parse_frontmatter(saved)[1] == "# Page 1\n\nPAGE ONE\n\n---\n\n# Page 2\n\nPAGE TWO"
 
 
 @pytest.mark.parametrize("total", [5_000, 16_000, 65_536, None])

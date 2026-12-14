@@ -50,3 +50,11 @@ Content of page 3."""
     assert 1 in pages
     assert 3 in pages
     assert 2 not in pages
+
+
+def test_parse_first_page_without_leading_separator():
+    body = "\n# Page 1\n\nFirst\n\n# Page 99\n\nStill first\n\n---\n\n# Page 2\n\nSecond"
+    assert MarkdownPageParser.parse_pages(body) == {
+        1: "First\n\n# Page 99\n\nStill first",
+        2: "Second",
+    }

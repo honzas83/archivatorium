@@ -569,7 +569,8 @@ class OCREngine:
                         stringify_frontmatter(
                             {"manifest_ref": [*retained, self.invocation.persist()]}
                         )
-                        + merged
+                        + "\n"
+                        + merged.removeprefix("---\n\n")
                     )
                     atomic_publish(output_md, merged.encode("utf-8"))
                     logger.info("Saved output to %s", output_md)
