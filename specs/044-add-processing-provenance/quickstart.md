@@ -20,6 +20,7 @@ uv run pytest tests/integration/test_processing_provenance.py \
 | Metadata regeneration | Rerun using the original OCR output and `--overwrite`. The output contains the original OCR lineage and replacement metadata ID. |
 | Repeated interlink | The second run records its own invocation. The target record bytes and reference list match the first run's output. |
 | Legacy Markdown | The input has no reference field. After metadata and a link-changing interlink, the final record resolves both known IDs. |
+| Read-only pipeline inputs | Run each stage with distinct input and output directories. Input Markdown bytes stay the same. Staged PDFs share the source inode on the same filesystem and use a single `pdf/` level. |
 | Release from parallel jobs | Merge at least two job directories and a copied entry. Every ID resolves once. Inject a missing reference and a conflicting ID and check all affected record paths, both conflict locations, nonzero status, and preservation of the previously valid manifest. |
 
 Also exercise clean with and without a content change, model-supplied provenance, dry runs for all four stages, zero-output invocations, exact configuration digests and redaction, same-destination ID collision retry, concurrent writers, and manifest write failure before document publication. For the OCR checkpoint case, inject an interruption on page two through the existing OCR test fixtures, then restart through the CLI against the saved partial output.
@@ -48,12 +49,12 @@ work=data/044-add-processing-provenance
 mkdir -p "$work/pdf"
 export ARCHIVATORIUM_MANIFEST_DIR="$PWD/$work/vault"
 uv run archivatorium ocr "$work/pdf" "$work/ocr"
-uv run archivatorium metadata "$work/ocr" "$work/vault" \
+uv run archivatorium metadata "$work/ocr" "$work/metadata" \
   --hierarchy-file topics/NATO_themes.yaml --tags-file topics/USEFUL_TAGS.yaml
-uv run archivatorium interlink "$work/vault"
+uv run archivatorium interlink "$work/metadata" "$work/vault"
 uv run archivatorium manifest verify "$work/vault"
 ```
 
-All three stages append directly to the vault manifest. Inspect a linked document's `manifest_ref` against that manifest and confirm that the three entries describe OCR, metadata, and interlink in that order. For repeated-link validation, compare that document before and after a second interlink run without `--force`. For regeneration validation, target a separate vault copy and run metadata against the original `"$work/ocr"` input with `--overwrite`, then compare the references before interlinking again.
+All three stages append directly to the vault manifest. Inspect a linked document's `manifest_ref` against that manifest and confirm that the three entries describe OCR, metadata, and interlink in that order. For repeated-link validation, use the linked vault as input to a second interlink run with a separate output and compare the two record copies. For regeneration validation, target a separate vault copy and run metadata against the original `"$work/ocr"` input with `--overwrite`, then compare the references before interlinking again.
 
 See the [processing contract](contracts/pipeline-provenance.md) for command behavior and the [release contract](contracts/release-manifest-cli.md) for parallel-job collection and diagnostics.

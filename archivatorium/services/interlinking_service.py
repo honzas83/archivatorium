@@ -1,5 +1,6 @@
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -268,7 +269,7 @@ class InterlinkingService:
         """Format generated document links as filename-only Markdown targets."""
         return Path(target_path).name
 
-    def discover(self) -> None:
+    def discover(self, paths: Iterable[Path] | None = None) -> None:
         """First pass: build the archive code maps by scanning all Markdown files, excluding index files, etc."""
         self.code_map = {}
         self.bibtex_map = {}
@@ -276,7 +277,7 @@ class InterlinkingService:
         self.documents = []
 
         # Sort files for deterministic behavior (handles duplicate codes consistently)
-        files = sorted(list(self.vault_dir.rglob("*.md")))
+        files = sorted(paths if paths is not None else self.vault_dir.rglob("*.md"))
         tag_parser = CanonicalTagParser()
 
         for md_file in files:

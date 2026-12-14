@@ -1,6 +1,7 @@
 import re
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from archivatorium.data_model import PageMetadata, ProcessingConfig
 from archivatorium.processor import (
@@ -19,6 +20,7 @@ from archivatorium.utils.files import (
     get_filtered_path,
     get_output_path,
     scan_files,
+    stage_assets,
 )
 from archivatorium.utils.logging import get_logger
 from archivatorium.utils.metadata import (
@@ -166,7 +168,9 @@ def run_processing(
         logger.info("No filter file provided or file empty. Proceeding without filtering.")
 
     freq_store = FrequencyStore()
-    files = sorted(list(scan_files(config.input_dir, config.input_mask)))
+    files = sorted(scan_files(config.input_dir, config.input_mask))
+    if not config.dry_run:
+        stage_assets(config.input_dir, config.output_dir, skip=set(files))
 
     logger.info(f"Processing {len(files)} files...")
 
@@ -202,9 +206,7 @@ def run_processing(
 
         if config.save_filtered and dropped:
             filtered_path = get_filtered_path(output_path)
-            ensure_directory_exists(filtered_path)
-            with open(filtered_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(dropped) + "\n")
+            provenance.atomic_publish(filtered_path, ("\n".join(dropped) + "\n").encode("utf-8"))
             logger.debug(f"Saved filtered lines to {filtered_path}")
 
         # Phase B: Enhanced DOCX generation
@@ -226,7 +228,10 @@ def run_processing(
 
                 processed_pages.append(metadata)
 
-            create_docx_from_pages(processed_pages, docx_path)
+            with TemporaryDirectory(dir=docx_path.parent) as temp:
+                staged_docx = Path(temp) / docx_path.name
+                create_docx_from_pages(processed_pages, staged_docx)
+                staged_docx.replace(docx_path)
             logger.debug(f"Generated DOCX with enhanced headers/footers: {docx_path}")
 
     # Pass 2: Generation of Frequency Report (AFTER all processing)

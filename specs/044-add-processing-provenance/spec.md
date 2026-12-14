@@ -57,6 +57,20 @@ A release maintainer can collect manifests from different stages and parallel jo
 2. **Given** records with an ID absent from the collected manifests, **when** verification runs, **then** it reports the missing ID and each affected record's release-relative path, and the release fails verification.
 3. **Given** different entries with the same ID in two job manifests, **when** collection runs, **then** it reports the shared ID, each conflicting source location, and the release-relative paths of records that reference the ID. The release fails verification.
 
+### User Story 4 - Run stages without changing inputs (Priority: P1)
+
+An operator can run every processing stage with the same input and output arguments, keep the input directories intact, and carry the source PDFs through to the release.
+
+**Independent Test.** Run OCR, clean, metadata, and interlink against four distinct output directories. Compare input Markdown bytes before and after each stage. From the final record, resolve its relative PDF link and its provenance IDs.
+
+**Acceptance Scenarios**
+
+1. **Given** a nested collection containing a source PDF, **when** each stage is run as `archivatorium.py COMMAND IN_DIR OUT_DIR`, **then** the existing input Markdown is unchanged and each stage writes to its own output. On a filesystem that supports hard links, each staged PDF shares the original PDF's inode.
+2. **Given** an input already carrying `collection/pdf/document.pdf`, **when** a downstream stage stages it, **then** it appears at `OUT_DIR/collection/pdf/document.pdf` beside `OUT_DIR/collection/document.md`. The output links use `[[pdf/document.pdf]]` and the path contains one `pdf/` level.
+3. **Given** a metadata directory containing an unlinked pair, **when** interlinking writes to a separate release directory, **then** only the release records contain new links and interlink provenance. Processing that linked release into a new output preserves the document bytes and references when no linking changes are needed.
+4. **Given** equal or overlapping input and output trees, **when** processing is requested, **then** the command stops before writing records, PDFs, or an invocation entry.
+5. **Given** two jobs using the same final manifest directory, **when** they process documents in separate output directories, **then** both append directly to the single release manifest and their references resolve there.
+
 ### Edge Cases
 
 - A generated ID already exists in the destination manifest. Retry ID generation before recording the new invocation.
@@ -64,6 +78,7 @@ A release maintainer can collect manifests from different stages and parallel jo
 - A manifest cannot be persisted. The stage must withhold any Markdown write that would reference that invocation.
 - Legacy partial OCR contains pages whose earlier invocation is unknown. A resume carries forward any known IDs and records its own contribution without inventing an ID for those pages.
 - A parallel-job ID conflict is a verification failure even if currently unreferenced. Its diagnostic can identify both source entries without a record path.
+- If the filesystem cannot make a PDF hard link, the stage copies the PDF. An existing output PDF with different contents is reported and preserved.
 
 ## Requirements *(mandatory)*
 
@@ -73,13 +88,17 @@ A release maintainer can collect manifests from different stages and parallel jo
 - **FR-002** Every invocation MUST receive a random, 12-character lowercase hexadecimal `command_id`. Separate invocations MUST receive distinct IDs even when arguments match. If an ID is already present in the destination manifest, the invocation MUST generate a replacement. Concurrent writers to the same manifest MUST preserve distinct IDs and complete entries.
 - **FR-003** Each entry MUST record the schema version, command ID, stage, UTC start time, executed arguments with secrets redacted, software revision, input and output locations or snapshot IDs, and relevant effective settings. For model calls, the entry MUST capture the provider, served model ID, and applicable effective OCR or metadata settings, including settings supplied by defaults. Each configuration file that affects output MUST be identified by a checksum of the version used. All recorded fields MUST exclude secret values.
 - **FR-004** A stage MUST persist its invocation entry before writing any Markdown that references its ID. Document references MUST represent actual contributions to that version.
-- **FR-005** Generated Markdown provenance MUST be stored in YAML frontmatter as an ordered list of command ID strings named `manifest_ref`, for example `manifest_ref: ["7c3e9a1f4d82", "a9b70c3d6e15", "d2f6408a9c31"]`. The pipeline MUST own the field and prevent model-generated metadata from supplying or overriding it.
+- **FR-005** Generated Markdown provenance MUST be stored in YAML frontmatter as an ordered list of command ID strings named `manifest_ref`, for example `manifest_ref: ["7c3e9a1f4d82", "a9b70c3d6e15", "d2f6408a9c31"]`. The pipeline MUST own the field and prevent model-generated metadata from supplying or overriding it. The field stays out of the document heading and metadata callout.
 - **FR-006** OCR MUST record its own ID when it contributes recognized content. When a resumed OCR run retains previously recognized pages, it MUST preserve the known IDs that contributed to those pages in their existing order and append its own ID if it adds or replaces pages. Regeneration MUST derive lineage from the inputs and content actually retained.
 - **FR-007** Metadata MUST inherit known references in order from the Markdown it uses and append its invocation ID when it generates a record. Clean MUST carry forward references for retained input and append its ID when its transformations contribute to the Markdown output.
 - **FR-008** Interlink MUST append its invocation ID when it changes a document, including when it adds an English-French link. A skipped file or a no-op interlink pass MUST preserve the document's existing list, including its absence on legacy records.
 - **FR-009** All stages MUST accept legacy Markdown that lacks `manifest_ref` where they accept Markdown as input. They MUST carry forward known references and record their own contributions when they write a changed version. A dry run MUST write neither manifest entries nor frontmatter.
 - **FR-010** Release assembly MUST support collecting entries from separate stage directories or parallel jobs and publish one `manifest.jsonl` at the release root. It MUST merge identical entries with the same ID and report different entries with the same ID as conflicts.
 - **FR-011** Release verification MUST check every `manifest_ref` against the root manifest and succeed only when each reference resolves to exactly one entry and there are no unresolved ID conflicts. Missing references and conflicts MUST be reported with the ID and every affected release record path. Conflict reports MUST also identify the source manifests and the location of each conflicting entry.
+- **FR-012** The four processing commands MUST accept two positional directories in the order `COMMAND IN_DIR OUT_DIR`. The repository launcher `archivatorium.py` and installed `archivatorium` command MUST provide the same interface.
+- **FR-013** Processing MUST use distinct, non-overlapping input and output trees, keep source Markdown bytes intact, and write transformed Markdown, indexes, and ancillary output outside the input tree. Markdown staged unchanged MUST be copied independently of its source.
+- **FR-014** Each stage MUST carry source PDFs to the output, preserving relative collection directories and placing PDFs in `pdf/` beside the corresponding Markdown. Already-staged PDFs MUST reuse that layout. PDFs MUST be hard-linked when supported, with a copy fallback when hard links are unavailable. Different PDF contents at the same target MUST be reported without overwriting the existing PDF.
+- **FR-015** The four commands MUST support a common release manifest directory independently of their document output directories. Parallel jobs that share this directory MUST append directly to the same `manifest.jsonl`. Merge remains available for releases assembled from separate manifests.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -96,6 +115,7 @@ A release maintainer can collect manifests from different stages and parallel jo
 - **SC-003** A release assembled from at least two parallel jobs resolves 100% of its document references exactly once, including when the same entry arrives in more than one job bundle.
 - **SC-004** Verification reports every injected missing or conflicting ID and identifies all affected record paths. Release verification fails for either type of issue.
 - **SC-005** The invocation checks account for one entry per real execution, zero entries and zero frontmatter writes per dry run, and zero exposed test secrets in the collected manifest.
+- **SC-006** In the four-stage acceptance run, all input Markdown bytes remain intact, every stage's PDF has the expected relative layout, and all staged PDFs share the original inode on the test filesystem.
 
 ## Assumptions
 

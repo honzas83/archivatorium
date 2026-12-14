@@ -85,6 +85,12 @@ Each task uses `- [ ] Tnnn [P?] [USn?] Description`. A `[P]` task can run alongs
 - [X] T027 Run the targeted acceptance tests and existing stage regressions listed in `specs/044-add-processing-provenance/quickstart.md`. Check all six requested scenarios and the additional tests for concurrency, redaction, and failed manifest publication.
 - [X] T028 Run the lint, formatting, complexity, typing, pytest, and coverage checks from `.specify/memory/constitution.md` and `specs/044-add-processing-provenance/quickstart.md`. Fix feature-related failures and verify that commits contain only relevant paths.
 
+## Phase 7 — User Story 4 — Run stages without changing inputs (P1)
+
+- [X] T029 [US4] Provide the checkout launcher in `archivatorium.py` and require separate input and output trees for all four stages in `archivatorium/cli.py`.
+- [X] T030 [US4] Carry PDFs through a single `pdf/` level and copy unchanged Markdown independently in `archivatorium/utils/files.py`. Use the shared staging behavior in `archivatorium/cli.py`, `archivatorium/core.py`, and `archivatorium/processor_metadata.py`.
+- [X] T031 [US4] Write linked records and fresh indexes to the target vault in `archivatorium/cli.py`, `archivatorium/services/interlinking_service.py`, and `archivatorium/services/indexing_service.py`. Verify input preservation and PDF staging in `tests/integration/test_processing_provenance.py`, `tests/integration/test_interlink_cli.py`, and `tests/integration/test_mirroring.py`.
+
 ## Dependencies and execution order
 
 ```text
@@ -96,7 +102,8 @@ Setup → Foundation → US1 fresh recording → US2 rerun lineage ──┐
 - **US1.** T007 and T008 can run together. T009–T013 can run together after both tests are defined. T014 follows T009, T010, and T012, and T015 follows T011, T013, and T014. T014 and T015 edit the same CLI file.
 - **US2.** T016 follows US1. T017–T020 can run together after T016. All four must finish for rerun acceptance.
 - **US3.** T021 can start after the foundation. T023 and T024 can run against synthetic manifests once T021 is defined, in that order. T022 follows T016 because it extends the same integration file and fixtures. T025 follows T020, T022, and T024. Run the resumed-release assertions once T017–T020 and T025 are complete.
-- **Polish.** T026, T027, and T028 follow all stories in that order so the final checks use the updated quickstart.
+- **Polish.** T026, T027, and T028 close the original provenance work.
+- **US4.** The staged-output follow-up builds on the original work. T029 and T030 establish the interface and layout before T031 uses them for interlink output.
 
 ## Parallel examples
 

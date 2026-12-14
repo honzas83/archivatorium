@@ -35,6 +35,8 @@ line-length = 100
 target-version = "py312"
 
 [tool.mypy]
+# The checkout launcher and the installed package intentionally have the same name.
+exclude = '^archivatorium\.py$'
 python_version = "3.12"
 strict = true
 warn_return_any = true

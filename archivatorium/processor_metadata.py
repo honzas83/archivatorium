@@ -28,6 +28,7 @@ from archivatorium.services.llm_client import (
 )
 from archivatorium.services.provenance import Invocation, ProvenanceError, is_manifest_artifact
 from archivatorium.services.tagging_service import TaggingService
+from archivatorium.utils.files import copy_file, stage_pdf, staged_pdf_path
 from archivatorium.utils.metadata import (
     extract_last_page_header,
     flatten_metadata,
@@ -36,7 +37,6 @@ from archivatorium.utils.metadata import (
     generate_citation_callout,
     generate_citekey,
     is_generated_document_markdown,
-    mirror_file,
     parse_frontmatter,
     prefix_tag,
     read_lineage,
@@ -170,13 +170,10 @@ class MetadataProcessor:
 
     def get_mirrored_pdf_path(self, input_file: Path) -> Path:
         """Return the generated vault location for a source PDF beside its Markdown."""
-        relative_parent = Path()
-        if self.input_dir:
-            try:
-                relative_parent = input_file.relative_to(self.input_dir).parent
-            except ValueError:
-                relative_parent = Path()
-        return self.output_dir / relative_parent / "pdf" / f"{input_file.stem}.pdf"
+        relative_pdf = Path(input_file.name)
+        if self.input_dir and input_file.is_relative_to(self.input_dir):
+            relative_pdf = input_file.relative_to(self.input_dir)
+        return self.output_dir / staged_pdf_path(relative_pdf)
 
     def _get_pdf_link(self, input_file: Path) -> str:
         """Calculates the Obsidian-style link to the mirrored source PDF."""
@@ -743,15 +740,9 @@ class MetadataProcessor:
                 frequent_tags = [tag for tag, _ in self.conceptual_tag_counts.most_common(50)]
                 self.process_file(input_file, output_file, frequent_tags)
             elif input_file.suffix.lower() == ".pdf":
-                pdf_output_file = self.get_mirrored_pdf_path(input_file)
-                if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
-                    raise ValueError(
-                        f"Ambiguous mirrored PDF target already exists: {pdf_output_file}"
-                    )
-                mirror_file(input_file, pdf_output_file)
+                stage_pdf(input_file, self.get_mirrored_pdf_path(input_file))
             else:
-                # Mirror other non-markdown files (or filtered md files)
-                mirror_file(input_file, output_file)
+                copy_file(input_file, output_file)
 
     def preflight_scan(self) -> None:
         """Scan output once and populate the registry and global counters with existing tags."""

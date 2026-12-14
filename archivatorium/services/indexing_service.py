@@ -8,6 +8,7 @@ import xlsxwriter  # type: ignore
 import yaml
 
 from archivatorium.models.metadata import CanonicalTags
+from archivatorium.services.provenance import atomic_publish
 from archivatorium.utils.metadata import parse_frontmatter, safe_identifier
 from archivatorium.utils.nlp import normalize_tag_component
 from archivatorium.utils.tag_parser import CanonicalTagParser
@@ -363,5 +364,5 @@ class IndexingService:
     def _write_index(self, filename: str, content: str) -> None:
         """Writes index content to a file in the vault root."""
         output_path = self.input_dir / filename
-        output_path.write_text(content, encoding="utf-8")
+        atomic_publish(output_path, content.encode("utf-8"))
         logger.info(f"Generated index: {filename}")

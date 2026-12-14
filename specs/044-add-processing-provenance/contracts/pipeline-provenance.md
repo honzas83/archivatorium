@@ -7,7 +7,9 @@
 | `archivatorium ocr INPUT_DIR OUTPUT_DIR` | `OUTPUT_DIR/manifest.jsonl` | Recognized content saved to generated Markdown, including partial checkpoints. |
 | `archivatorium clean INPUT_DIR OUTPUT_DIR` | `OUTPUT_DIR/manifest.jsonl` | Clean transforms retained input into the main Markdown output. |
 | `archivatorium metadata INPUT_DIR OUTPUT_DIR --hierarchy-file FILE --tags-file FILE` | `OUTPUT_DIR/manifest.jsonl` | Metadata writes an enriched record from its selected source. |
-| `archivatorium interlink VAULT_DIR` | `VAULT_DIR/manifest.jsonl` | Interlink changes a document, including a change to its language-version links. |
+| `archivatorium interlink IN_DIR OUT_DIR` | `OUT_DIR/manifest.jsonl` | Interlink changes a document, including a change to its language-version links. |
+
+Use either `python archivatorium.py COMMAND IN_DIR OUT_DIR` from the checkout or the installed `archivatorium COMMAND IN_DIR OUT_DIR`. The input and output trees must be separate. Interlink writes linked records and indexes to `OUT_DIR`; to check a no-op, use an already linked vault as the next input. Each stage carries PDFs into `pdf/` beside the corresponding record, including PDFs already staged under `pdf/`. The stage hard-links these files when possible and copies when the filesystem cannot create a hard link. Unchanged Markdown in a staged output is an independent copy. Source manifests stay with their respective invocations unless a shared manifest directory is configured.
 
 A non-dry processing invocation appends one entry, including when there are no eligible files or every eligible file is skipped. Help and usage errors before processing begins produce zero entries. A successful entry is available before its ID can appear in Markdown, and a publication failure stops attributed writes and causes a CLI error. Independent invocations with identical arguments get different IDs. One invocation with many workers shares one ID.
 
@@ -22,7 +24,7 @@ The metadata mirroring pass reserves `manifest.jsonl` and the manifest writer's 
 - **OCR** Records render DPI, page-header policy, selected mode and request profile, previous-page context policy, resolved reasoning and generation settings, and worker count. Use the provider-translated defaults where Archivatorium supplies them. A setting left to the provider is represented as provider-controlled.
 - **Clean** Records the selected mask, effective width, filtering and ancillary output options, and the digest of the filter file used when applicable.
 - **Metadata** Records the mask, citekey mode, overwrite policy, worker count, effective PDF and vault locations, reasoning and generation defaults, and the effective token-budget policy, including resolved context limits once used. Identifies the taxonomy, useful tags, optional tokenizer, and effective template files by digest.
-- **Interlink** Records the input vault and force policy and identifies the custom or default unifications file by digest when used.
+- **Interlink** Records the input and output vault locations and force policy and identifies the custom or default unifications file by digest when used.
 
 Model-backed settings identify the provider, requested model, and served identity according to the [data model](../data-model.md). Capture settings and file digests from the values actually applied. Avoid recording file contents, provider request or response bodies, endpoint secrets, and secret-derived checksums.
 

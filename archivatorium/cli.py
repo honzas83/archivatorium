@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any, cast
 
@@ -36,9 +37,16 @@ from archivatorium.services.provenance import (
 from archivatorium.services.release_manifest import inspect_release
 from archivatorium.services.tagging_service import TaggingService
 from archivatorium.services.windowing_service import SlidingWindowService
-from archivatorium.utils.files import initialize_vault_from_template
+from archivatorium.utils.files import (
+    copy_file,
+    initialize_vault_from_template,
+    pdf_sources,
+    stage_assets,
+    stage_pdf,
+    stage_pdfs,
+    staged_pdf_path,
+)
 from archivatorium.utils.logging import setup_logging
-from archivatorium.utils.metadata import mirror_file
 from archivatorium.utils.model_think import (
     MODEL_THINK_CHOICE,
     MODEL_THINK_DEFAULT,
@@ -54,6 +62,9 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
         @wraps(callback)
         def run(**parameters: Any) -> None:
             manifest_dir = parameters.pop("manifest_dir", None)
+            input_dir = parameters["input_dir"]
+            root = parameters["output_dir"]
+            _require_distinct_trees(input_dir, root)
             if parameters.get("dry_run"):
                 callback(**parameters, invocation=None)
                 return
@@ -68,9 +79,8 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
                 == click.core.ParameterSource.COMMANDLINE
             ):
                 supplied["manifest_dir"] = manifest_dir
-            root = parameters["vault_dir" if stage == "interlink" else "output_dir"]
             invocation = Invocation(stage, root, supplied, manifest_dir=manifest_dir)
-            invocation.inputs["root"] = parameters.get("input_dir", root)
+            invocation.inputs["root"] = input_dir
             invocation.settings.update(
                 {
                     key: value
@@ -109,6 +119,17 @@ def _audit_command(stage: Stage) -> Callable[[Callable[..., None]], Callable[...
         )(run)
 
     return decorate
+
+
+def _require_distinct_trees(input_dir: Path, output_dir: Path) -> None:
+    source, target = input_dir.resolve(), output_dir.resolve()
+    if source.is_relative_to(target) or target.is_relative_to(source):
+        raise click.UsageError("IN_DIR and OUT_DIR must be separate, non-overlapping directories")
+    for path in output_dir.rglob("*"):
+        if path.is_symlink():
+            linked = path.resolve()
+            if linked.is_relative_to(source) or source.is_relative_to(linked):
+                raise click.UsageError(f"Output contains a symlink overlapping IN_DIR: {path}")
 
 
 def _record_model(invocation: Invocation, connection: ModelConnection) -> None:
@@ -183,8 +204,10 @@ def cli(verbose: bool) -> None:
 
 
 @cli.command()
-@click.argument("input_dir", type=click.Path(exists=True, path_type=Path))
-@click.argument("output_dir", type=click.Path(path_type=Path))
+@click.argument(
+    "input_dir", metavar="IN_DIR", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.argument("output_dir", metavar="OUT_DIR", type=click.Path(file_okay=False, path_type=Path))
 @click.option("--mask", default="*.md", help="Glob pattern for files to process (default: *.md).")
 @click.option(
     "--width",
@@ -244,6 +267,10 @@ def clean(  # noqa: PLR0913
         filter_file_path=filter_file,
     )
     report = output_dir / frequency_file if frequency_file.parent == Path(".") else frequency_file
+    if report.resolve().is_relative_to(input_dir.resolve()):
+        raise click.UsageError("The frequency report cannot be written inside IN_DIR")
+    if docx is not None and not dry_run:
+        _require_distinct_trees(input_dir, docx)
     if is_manifest_artifact(report.resolve()):
         raise click.UsageError("The frequency report cannot use a reserved manifest filename")
     if invocation is not None:
@@ -253,12 +280,17 @@ def clean(  # noqa: PLR0913
         invocation.outputs["frequency_report"] = report
         if docx is not None:
             invocation.outputs["docx"] = docx
-    run_processing(config, invocation)
+    try:
+        run_processing(config, invocation)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.command()
-@click.argument("input_dir", type=click.Path(exists=True, path_type=Path))
-@click.argument("output_dir", type=click.Path(path_type=Path))
+@click.argument(
+    "input_dir", metavar="IN_DIR", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.argument("output_dir", metavar="OUT_DIR", type=click.Path(file_okay=False, path_type=Path))
 @click.option("--mask", default="*.md", help="Glob pattern for files to process (default: *.md).")
 @click.option(
     "--llm-provider",
@@ -290,7 +322,9 @@ def clean(  # noqa: PLR0913
     help="Reasoning effort for metadata extraction and tag inference.",
 )
 @click.option(
-    "--pdf-dir", type=click.Path(path_type=Path), help="Directory containing source PDFs."
+    "--pdf-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Additional directory containing source PDFs.",
 )
 @click.option("--vault-root", type=click.Path(path_type=Path), help="Root of the Obsidian vault.")
 @click.option(
@@ -365,7 +399,7 @@ def metadata(  # noqa: PLR0913
 
     resolved_model = connection.model
     effective_vault_root = vault_root or output_dir
-    effective_pdf_dir = pdf_dir or output_dir
+    effective_pdf_dir = pdf_dir or input_dir
     if invocation is not None:
         _record_model(invocation, connection)
         cast(LLMClient | OllamaClient, llm_client).response_observer = invocation.observe_model
@@ -412,26 +446,21 @@ def metadata(  # noqa: PLR0913
 
     matching_markdown = set(processor.get_files(input_dir, mask=mask, all_files=False))
     files = sorted(processor.get_files(input_dir, mask=mask, all_files=True))
+    if not dry_run:
+        try:
+            stage_pdfs(input_dir, output_dir)
+            if effective_pdf_dir.resolve() != input_dir.resolve():
+                stage_pdfs(effective_pdf_dir, output_dir)
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     if not files:
         click.echo("No files found to process.")
         return
 
     def process_non_metadata_file(input_file: Path) -> None:
-        relative_path = input_file.relative_to(input_dir)
-        output_file = output_dir / relative_path
-        is_md = input_file.suffix.lower() == ".md"
-        is_filtered = input_file.name.endswith(".filtered.md")
-        is_pdf = input_file.suffix.lower() == ".pdf"
-
-        if is_md and not is_filtered:
-            mirror_file(input_file, output_file)
-        elif is_pdf:
-            pdf_output_file = processor.get_mirrored_pdf_path(input_file)
-            if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
-                raise ValueError(f"Ambiguous mirrored PDF target already exists: {pdf_output_file}")
-            mirror_file(input_file, pdf_output_file)
-        else:
-            mirror_file(input_file, output_file)
+        if input_file.suffix.lower() != ".pdf":
+            copy_file(input_file, output_dir / input_file.relative_to(input_dir))
 
     if concurrency == 1 or dry_run:
         with click.progressbar(files, label="Processing files") as bar:
@@ -442,7 +471,6 @@ def metadata(  # noqa: PLR0913
                 try:
                     is_md = input_file.suffix.lower() == ".md"
                     is_filtered = input_file.name.endswith(".filtered.md")
-                    is_pdf = input_file.suffix.lower() == ".pdf"
 
                     if dry_run:
                         click.echo(f"\n[DRY-RUN] Would consider {relative_path}")
@@ -454,17 +482,8 @@ def metadata(  # noqa: PLR0913
                             tag for tag, _ in processor.conceptual_tag_counts.most_common(50)
                         ]
                         processor.process_file(input_file, output_file, frequent_tags)
-                    elif is_md and not is_filtered:
-                        mirror_file(input_file, output_file)
-                    elif is_pdf:
-                        pdf_output_file = processor.get_mirrored_pdf_path(input_file)
-                        if pdf_output_file.exists() and not pdf_output_file.samefile(input_file):
-                            raise ValueError(
-                                f"Ambiguous mirrored PDF target already exists: {pdf_output_file}"
-                            )
-                        mirror_file(input_file, pdf_output_file)
                     else:
-                        mirror_file(input_file, output_file)
+                        process_non_metadata_file(input_file)
                 except Exception as e:
                     click.echo(f"\nError processing {relative_path}: {e}", err=True)
         return
@@ -518,8 +537,10 @@ def metadata(  # noqa: PLR0913
 
 
 @cli.command()
-@click.argument("input_dir", type=click.Path(exists=True, path_type=Path))
-@click.argument("output_dir", type=click.Path(path_type=Path))
+@click.argument(
+    "input_dir", metavar="IN_DIR", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.argument("output_dir", metavar="OUT_DIR", type=click.Path(file_okay=False, path_type=Path))
 @click.option("--mask", default="*.md", help="Glob pattern for files to process (default: *.md).")
 @click.option("--template-dir", type=click.Path(exists=True, path_type=Path), required=True)
 def obsidian(input_dir: Path, output_dir: Path, mask: str, template_dir: Path) -> None:
@@ -530,7 +551,10 @@ def obsidian(input_dir: Path, output_dir: Path, mask: str, template_dir: Path) -
 
 
 @cli.command()
-@click.argument("vault_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.argument(
+    "input_dir", metavar="IN_DIR", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.argument("output_dir", metavar="OUT_DIR", type=click.Path(file_okay=False, path_type=Path))
 @click.option("--dry-run", is_flag=True, help="If set, logs changes without writing to files.")
 @click.option("--verbose", is_flag=True, help="Show detailed matching logs.")
 @click.option("--force", is_flag=True, help="Regenerate all links, even if they already exist.")
@@ -541,28 +565,37 @@ def obsidian(input_dir: Path, output_dir: Path, mask: str, template_dir: Path) -
 )
 @_audit_command("interlink")
 def interlink(
-    vault_dir: Path,
+    input_dir: Path,
+    output_dir: Path,
     dry_run: bool,
     verbose: bool,
     force: bool,
     unifications: Path | None,
     invocation: Invocation | None = None,
 ) -> None:
-    """Post-processes a generated Obsidian vault in-place to interlink documents, generate indices, and export metadata."""
+    """Stage a linked vault and generate indices and metadata exports in OUT_DIR."""
 
     if invocation is not None:
         invocation.active = True
-    service = InterlinkingService(vault_dir, unifications_path=unifications, invocation=invocation)
+    copied = None
+    if not dry_run:
+        try:
+            copied = stage_assets(input_dir, output_dir)
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+    service = InterlinkingService(
+        input_dir if dry_run else output_dir, unifications_path=unifications, invocation=invocation
+    )
 
-    click.echo(f"Scanning vault: {vault_dir}")
-    service.discover()
+    click.echo(f"Scanning vault: {service.vault_dir}")
+    service.discover(copied)
 
     click.echo(f"Interlinking {len(service.code_map)} unique archive codes...")
     service.interlink_all(dry_run=dry_run, verbose=verbose, force=force)
 
     click.echo("Generating Markdown indices and XLSX export...")
     # Map final (potentially updated) VaultDocuments to IndexEntries
-    indexer = IndexingService(vault_dir)
+    indexer = IndexingService(output_dir)
     for doc in service.documents:
         entry = IndexEntry(
             doc_path=Path(doc.vault_relative_path),
@@ -575,8 +608,11 @@ def interlink(
         indexer.entries.append(entry)
 
     if not dry_run:
-        # Generate outputs in VAULT_DIR
-        indexer.generate_xlsx(vault_dir / "metadata_index.xlsx")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=output_dir) as temp:
+            workbook = Path(temp) / "metadata_index.xlsx"
+            indexer.generate_xlsx(workbook)
+            workbook.replace(output_dir / workbook.name)
         indexer.generate_markdown_indices()
     else:
         click.echo("[DRY-RUN] Would generate index files and metadata_index.xlsx")
@@ -585,8 +621,10 @@ def interlink(
 
 
 @cli.command()
-@click.argument("input_dir", type=click.Path(exists=True, path_type=Path))
-@click.argument("output_dir", type=click.Path(path_type=Path))
+@click.argument(
+    "input_dir", metavar="IN_DIR", type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.argument("output_dir", metavar="OUT_DIR", type=click.Path(file_okay=False, path_type=Path))
 @click.option(
     "--llm-provider",
     type=click.Choice(["ollama", "e-infra"]),
@@ -698,8 +736,11 @@ def ocr(  # noqa: PLR0913
 ) -> None:
     """OCR multipage PDF files using the selected vision model."""
     if dry_run:
-        for path in _ocr_inputs(input_dir):
-            click.echo(f"[DRY-RUN] Would OCR {path.relative_to(input_dir)}")
+        try:
+            for path in pdf_sources(input_dir).values():
+                click.echo(f"[DRY-RUN] Would OCR {path.relative_to(input_dir)}")
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
         return
 
     started_at = perf_counter()
@@ -797,7 +838,12 @@ def ocr(  # noqa: PLR0913
         engine = build_ocr_engine() if concurrency == 1 else None
 
         # Recursively find pdf files
-        pdf_files = _ocr_inputs(input_dir)
+        try:
+            pdf_files = pdf_sources(input_dir)
+            for pdf_file in pdf_files.values():
+                stage_pdf(pdf_file, output_dir / staged_pdf_path(pdf_file.relative_to(input_dir)))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
 
         if not pdf_files:
             click.echo(f"No PDF files found in {input_dir}")
@@ -807,9 +853,9 @@ def ocr(  # noqa: PLR0913
         if concurrency == 1:
             assert engine is not None
             with click.progressbar(pdf_files, label="Processing PDFs") as bar:
-                for pdf_file in bar:
-                    rel_path = pdf_file.relative_to(input_dir)
-                    output_md = output_dir / rel_path.with_suffix(".md")
+                for rel_path in bar:
+                    pdf_file = pdf_files[rel_path]
+                    output_md = output_dir / rel_path
                     try:
                         engine.run_ocr(
                             input_pdf=pdf_file,
@@ -817,16 +863,18 @@ def ocr(  # noqa: PLR0913
                             page_header=not no_page_header,
                         )
                     except Exception as e:
-                        click.echo(f"\nError processing {rel_path}: {e}", err=True)
+                        click.echo(
+                            f"\nError processing {pdf_file.relative_to(input_dir)}: {e}", err=True
+                        )
                     finally:
                         overall_attempted_pages += engine.last_run_attempted_pages
                         _log_ocr_cumulative_timing(started_at, overall_attempted_pages)
             return
 
-        def process_pdf(pdf_file: Path) -> tuple[Path, int, Exception | None]:
+        def process_pdf(rel_path: Path) -> tuple[Path, int, Exception | None]:
             engine = build_ocr_engine()
-            rel_path = pdf_file.relative_to(input_dir)
-            output_md = output_dir / rel_path.with_suffix(".md")
+            pdf_file = pdf_files[rel_path]
+            output_md = output_dir / rel_path
             error: Exception | None = None
             try:
                 engine.run_ocr(
@@ -844,8 +892,7 @@ def ocr(  # noqa: PLR0913
         ):
             futures = {executor.submit(process_pdf, pdf_file): pdf_file for pdf_file in pdf_files}
             for future in as_completed(futures):
-                pdf_file = futures[future]
-                rel_path = pdf_file.relative_to(input_dir)
+                rel_path = futures[future]
                 attempted_pages = 0
                 error: Exception | None = None
                 try:
@@ -853,18 +900,13 @@ def ocr(  # noqa: PLR0913
                 except Exception as exc:
                     error = exc
                 if error is not None:
-                    click.echo(f"\nError processing {rel_path}: {error}", err=True)
+                    source_path = pdf_files[rel_path].relative_to(input_dir)
+                    click.echo(f"\nError processing {source_path}: {error}", err=True)
                 overall_attempted_pages += attempted_pages
                 _log_ocr_cumulative_timing(started_at, overall_attempted_pages)
                 parallel_bar.update(1)
     finally:
         _log_ocr_overall_timing(started_at, overall_attempted_pages)
-
-
-def _ocr_inputs(input_dir: Path) -> list[Path]:
-    return sorted(
-        path for path in input_dir.rglob("*") if path.suffix.lower() == ".pdf" and path.is_file()
-    )
 
 
 @cli.group()

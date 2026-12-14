@@ -7,7 +7,7 @@ def test_interlink_command_exists():
     runner = CliRunner()
     result = runner.invoke(cli, ["interlink", "--help"])
     assert result.exit_code == 0
-    assert "Post-processes a generated Obsidian vault" in result.output
+    assert "IN_DIR OUT_DIR" in result.output
 
 
 def test_full_vault_interlinking(tmp_path):
@@ -61,11 +61,14 @@ language: French
     )
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["interlink", str(vault)])
+    linked = tmp_path / "linked"
+    result = runner.invoke(cli, ["interlink", str(vault), str(linked)])
     assert result.exit_code == 0
 
     # Check doc1
-    c1 = doc1.read_text(encoding="utf-8")
+    c1 = (linked / doc1.name).read_text(encoding="utf-8")
+    assert "[French](doc1_fr.md)" not in doc1.read_text(encoding="utf-8")
+    assert not (linked / doc1.name).samefile(doc1)
     # References should link to doc2 (French version is only version)
     assert "[CODE2](doc2.md)" in c1
     # Body should link
@@ -74,7 +77,7 @@ language: French
     assert "language_versions: | [French](doc1_fr.md)" in c1
 
     # Check doc2
-    c2 = doc2.read_text(encoding="utf-8")
+    c2 = (linked / doc2.name).read_text(encoding="utf-8")
     # References should link to doc1_fr (same language priority)
     assert "[CODE1](doc1_fr.md)" in c2
     # Body should link
@@ -96,12 +99,13 @@ language: English
     )
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["interlink", str(vault)])
+    linked = tmp_path / "linked"
+    result = runner.invoke(cli, ["interlink", str(vault), str(linked)])
 
     assert result.exit_code == 0
-    assert (vault / "Index - Organizations.md").exists()
-    assert not (vault / "Index - States.md").exists()
-    xlsx = vault / "metadata_index.xlsx"
+    assert (linked / "Index - Organizations.md").exists()
+    assert not (linked / "Index - States.md").exists()
+    xlsx = linked / "metadata_index.xlsx"
     assert xlsx.exists()
 
 
@@ -137,10 +141,11 @@ language: French
     )
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["interlink", str(vault)])
+    linked = tmp_path / "linked"
+    result = runner.invoke(cli, ["interlink", str(vault), str(linked)])
 
     assert result.exit_code == 0
-    content = english.read_text(encoding="utf-8")
+    content = (linked / english.relative_to(vault)).read_text(encoding="utf-8")
     assert "[French](NPG-D(74)12_FRE.md)" in content
     assert "[French](NPG - Nuclear Planning Group/" not in content
 
@@ -182,9 +187,32 @@ language: English
     )
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["interlink", str(vault)])
+    linked = tmp_path / "linked"
+    result = runner.invoke(cli, ["interlink", str(vault), str(linked)])
 
     assert result.exit_code == 0
-    content = source.read_text(encoding="utf-8")
+    content = (linked / source.relative_to(vault)).read_text(encoding="utf-8")
     assert "[NPG(STUDY)/38](NPG(STUDY)38_ENG.md)" in content
     assert "[NPG(STUDY)/38](NPG - Nuclear Planning Group/" not in content
+
+
+def test_processing_commands_reject_overlapping_trees(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    original = source / "original.md"
+    original.write_bytes(b"untouched\n")
+    taxonomy = tmp_path / "taxonomy.yaml"
+    taxonomy.write_text("{}\n")
+    runner = CliRunner()
+    commands = [
+        ("ocr", []),
+        ("clean", []),
+        ("metadata", ["--hierarchy-file", str(taxonomy), "--tags-file", str(taxonomy)]),
+        ("interlink", []),
+    ]
+    for command, options in commands:
+        result = runner.invoke(cli, [command, str(source), str(source / "nested"), *options])
+        assert result.exit_code == 2, result.output
+        assert "non-overlapping" in result.output
+    assert list(source.iterdir()) == [original]
+    assert original.read_bytes() == b"untouched\n"

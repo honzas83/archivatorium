@@ -67,8 +67,9 @@ def test_fresh_processing_and_clean_lineage(
     tmp_path, monkeypatch, hierarchy_file, useful_tags_file, shared
 ):
     pdf, ocr, cleaned, vault = [tmp_path / name for name in ("pdf", "ocr", "clean", "vault")]
+    release = tmp_path / "release"
     if shared:
-        monkeypatch.setenv("ARCHIVATORIUM_MANIFEST_DIR", str(vault))
+        monkeypatch.setenv("ARCHIVATORIUM_MANIFEST_DIR", str(release))
     pdf.mkdir()
     for name in (ENGLISH, FRENCH):
         (pdf / f"{name}.pdf").touch()
@@ -78,23 +79,33 @@ def test_fresh_processing_and_clean_lineage(
         patch.object(TaggingService, "extract_tags"),
     ):
         run("ocr", pdf, ocr, "--password", "example-credential")
-        run(*metadata_args(ocr, vault, hierarchy_file, useful_tags_file))
-        run("interlink", vault)
         run("clean", ocr, cleaned, "--width", "12")
+        run(*metadata_args(cleaned if shared else ocr, vault, hierarchy_file, useful_tags_file))
+        metadata_before = (vault / f"{ENGLISH}.md").read_bytes()
+        run("interlink", vault, release)
 
     if shared:
-        ocr_entry, metadata, interlink, clean = entries(vault)
+        ocr_entry, clean, metadata, interlink = entries(release)
         assert not (ocr / "manifest.jsonl").exists()
         assert not (cleaned / "manifest.jsonl").exists()
-        run("manifest", "verify", vault)
+        run("manifest", "verify", release)
     else:
         ocr_entry, clean = entries(ocr)[0], entries(cleaned)[0]
-        metadata, interlink = entries(vault)
-    target = (vault / f"{ENGLISH}.md").read_text()
+        metadata = entries(vault)[0]
+        interlink = entries(release)[0]
+    assert (vault / f"{ENGLISH}.md").read_bytes() == metadata_before
+    source_pdf = pdf / f"{ENGLISH}.pdf"
+    for stage in (ocr, cleaned, vault, release):
+        assert (stage / "pdf" / source_pdf.name).samefile(source_pdf)
+        assert not (stage / "pdf" / "pdf").exists()
+    target = (release / f"{ENGLISH}.md").read_text()
     assert f"[French]({FRENCH}.md)" in target
-    assert read_lineage(target) == [row["command_id"] for row in (ocr_entry, metadata, interlink)]
+    contributors = (
+        [ocr_entry, clean, metadata, interlink] if shared else [ocr_entry, metadata, interlink]
+    )
+    assert read_lineage(target) == [row["command_id"] for row in contributors]
     assert ocr_entry["model"]["served_model_id"] == "actual-ocr"
-    assert "example-credential" not in ((vault if shared else ocr) / "manifest.jsonl").read_text()
+    assert "example-credential" not in ((release if shared else ocr) / "manifest.jsonl").read_text()
     assert read_lineage((cleaned / f"{ENGLISH}.md").read_text()) == [
         ocr_entry["command_id"],
         clean["command_id"],
@@ -116,7 +127,8 @@ def test_interrupted_ocr_resume_and_metadata_regeneration(
         return tmp_path / f"{path.stem}-{page}-first.png"
 
     record = ocr / f"{ENGLISH}.md"
-    final = vault / record.name
+    release, repeat = tmp_path / "release", tmp_path / "repeat"
+    final = release / record.name
     fake_ocr(monkeypatch, render_interrupted, pages=2)
     with (
         patch("ollama.Client.chat", side_effect=model_reply),
@@ -142,17 +154,19 @@ def test_interrupted_ocr_resume_and_metadata_regeneration(
         assert record.read_bytes() == before_skip
         args = metadata_args(ocr, vault, hierarchy_file, useful_tags_file)
         run(*args)
-        run("interlink", vault)
+        run("interlink", vault, release)
         before_noop = final.read_bytes()
-        metadata_id, interlink_id = [entry["command_id"] for entry in entries(vault)]
+        metadata_id = entries(vault)[0]["command_id"]
+        interlink_id = entries(release)[0]["command_id"]
         assert read_lineage(final.read_text()) == [first_id, second_id, metadata_id, interlink_id]
-        run("interlink", vault)
+        run("interlink", release, repeat)
+        assert (repeat / final.name).read_bytes() == before_noop
         assert final.read_bytes() == before_noop
-        assert entries(vault)[-1]["command_id"] != interlink_id
+        assert entries(repeat)[0]["command_id"] != interlink_id
 
-        run("manifest", "merge", vault, ocr / "manifest.jsonl")
-        run("manifest", "verify", vault)
-        rows = {row["command_id"]: row["stage"] for row in entries(vault)}
+        run("manifest", "merge", release, ocr / "manifest.jsonl", vault / "manifest.jsonl")
+        run("manifest", "verify", release)
+        rows = {row["command_id"]: row["stage"] for row in entries(release)}
         assert [rows[ref] for ref in read_lineage(final.read_text())] == [
             "ocr",
             "ocr",
@@ -161,11 +175,12 @@ def test_interrupted_ocr_resume_and_metadata_regeneration(
         ]
 
         run(*args, "--overwrite")
-        assert read_lineage(final.read_text()) == [
+        assert read_lineage((vault / record.name).read_text()) == [
             first_id,
             second_id,
             entries(vault)[-1]["command_id"],
         ]
+        assert final.read_bytes() == before_noop
 
         run("ocr", pdf, ocr, "--no-page-header")
         assert read_lineage(record.read_text()) == [entries(ocr)[-1]["command_id"]]
@@ -182,18 +197,22 @@ def test_legacy_and_dry_runs(tmp_path, monkeypatch, hierarchy_file, useful_tags_
         patch.object(TaggingService, "extract_tags"),
     ):
         run(*metadata_args(original, vault, hierarchy_file, useful_tags_file))
-        run("interlink", vault)
+        release = tmp_path / "release"
+        run("interlink", vault, release)
     record = vault / legacy.name
-    assert read_lineage(record.read_text()) == [entry["command_id"] for entry in entries(vault)]
+    assert read_lineage((release / legacy.name).read_text()) == [
+        entries(vault)[0]["command_id"],
+        entries(release)[0]["command_id"],
+    ]
     assert read_lineage(legacy.read_text()) == []
     before = record.read_bytes(), (vault / "manifest.jsonl").read_bytes()
     monkeypatch.setattr(OCREngine, "count_pdf_pages", lambda *_: pytest.fail("unexpected PDF read"))
     (original / "sample.pdf").touch()
     commands = [
         ["ocr", original, preview],
-        ["clean", original, preview, "--width", 12],
+        ["clean", original, preview, "--width", "12"],
         metadata_args(original, preview, hierarchy_file, useful_tags_file),
-        ["interlink", vault],
+        ["interlink", vault, preview],
     ]
     for command in commands:
         run(*command, "--dry-run")

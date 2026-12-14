@@ -31,6 +31,6 @@
 
 ## Notes
 
-- Fourteen acceptance scenarios cover fresh processing, resumed OCR, regeneration, skipped and unchanged records, legacy input, dry runs, and parallel release assembly.
+- Nineteen acceptance scenarios cover fresh processing, resumed OCR, regeneration, skipped and unchanged records, legacy input, dry runs, parallel release assembly, and read-only stage inputs with PDF staging.
 - The specified manifest and frontmatter formats are part of the researcher-facing release contract.
 - ID collisions, concurrent writers, and manifest write failure have explicit expected outcomes in the requirements and edge cases.
