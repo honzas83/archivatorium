@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any
+from unicodedata import normalize
 
 logger = logging.getLogger(__name__)
 DOCUMENT_TOKEN_LIMIT = 32_000
@@ -85,14 +86,20 @@ def load_tokenizer(path: Path) -> TokenCounter:
     return _LocalTokenizer(tokenizer)
 
 
-def _normalized_bytes(text: str, *, space_expansion: int) -> int:
-    return len(text.encode("utf-8")) + space_expansion * text.count(" ")
+def _gemma_bytes(text: str) -> int:
+    return len(text.encode("utf-8")) + 2 * text.count(" ")
+
+
+def _qwen_bytes(text: str) -> int:
+    return max(len(text.encode("utf-8")), len(normalize("NFC", text).encode("utf-8")))
 
 
 def conservative_counter(family: str | None) -> TokenCounter:
     # Each BPE token consumes at least one byte of normalized input.
-    if family in {"gemma4", "qwen3.8"}:
-        return partial(_normalized_bytes, space_expansion=2 if family == "gemma4" else 0)
+    if family == "gemma4":
+        return _gemma_bytes
+    if family == "qwen3.8":
+        return _qwen_bytes
     raise SizingError(
         "No verified tokenizer for this model; supply a matching --llm-tokenizer-file"
     )

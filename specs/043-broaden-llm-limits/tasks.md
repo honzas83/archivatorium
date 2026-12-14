@@ -71,9 +71,9 @@
 
 ## Phase 6 — Polish and cross-cutting validation
 
-- [ ] T025 Run the focused suite and native compatibility goldens in `tests/integration/test_ollama_compatibility.py` and `tests/unit/test_ocr_engine.py` using `specs/043-broaden-llm-limits/quickstart.md`. Verify that request changes are scoped to budgeted metadata and tagging.
-- [ ] T026 Run Ruff lint and format checks, Flake8 with cognitive-complexity checking, strict mypy, and the credential-free pytest suite with coverage using `pyproject.toml`, `.flake8`, and the repository quality instructions. Record unrelated baseline failures separately.
-- [ ] T027 Reconcile implementation and validation results with `specs/043-broaden-llm-limits/quickstart.md`. If authorized provider access and a matching tokenizer are available, run the synthetic smoke checks under `data/043-broaden-llm-limits/` and compare reported prompt usage where available. Record which provider checks ran and any findings on effective context or completion.
+- [X] T025 Run the focused suite and native compatibility goldens in `tests/integration/test_ollama_compatibility.py` and `tests/unit/test_ocr_engine.py` using `specs/043-broaden-llm-limits/quickstart.md`. Verify that request changes are scoped to budgeted metadata and tagging.
+- [X] T026 Run Ruff lint and format checks, Flake8 with cognitive-complexity checking, strict mypy, and the credential-free pytest suite with coverage using `pyproject.toml`, `.flake8`, and the repository quality instructions. Record unrelated baseline failures separately.
+- [X] T027 Reconcile implementation and validation results with `specs/043-broaden-llm-limits/quickstart.md`. If authorized provider access and a matching tokenizer are available, run the synthetic smoke checks under `data/043-broaden-llm-limits/` and compare reported prompt usage where available. Record which provider checks ran and any findings on effective context or completion.
 
 ## Dependencies and execution order
 

@@ -32,6 +32,7 @@ def test_conservative_count_preserves_original_text_and_accounts_for_gemma_space
     count = conservative_counter("gemma4")
     assert count("é 界") == 8
     assert count("<|im_start|>") == 12
+    assert conservative_counter("qwen3.8")("\u0344") == 4  # NFC expands the input.
     policy = BudgetPolicy(lambda: ContextLimits(9, 4), counter=count)
     budget = policy.for_pass("metadata", 1)
     assert budget.excerpt("é界") == "é"
