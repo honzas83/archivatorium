@@ -10,7 +10,7 @@
 
 ## Phase 1 — Setup
 
-- [ ] T001 Add the optional `model-tokenizer` extra for loading a local `tokenizer.json` in `pyproject.toml`, refresh `uv.lock`, and verify that the default install omits the optional dependency.
+- [X] T001 Add the optional `model-tokenizer` extra for loading a local `tokenizer.json` in `pyproject.toml`, refresh `uv.lock`, and verify that the default install omits the optional dependency.
 
 ## Phase 2 — Shared foundation
 
